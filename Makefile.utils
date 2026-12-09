@@ -177,7 +177,7 @@ else
 $(FIRMWARE_BIN_FULL): $(U_BOOT_BIN) $(UB_ENV_BIN) $(DATA_BIN) $(KERNEL_BIN) $(ROOTFS_BIN)
 	@$(TEAL) "$@"
 	# create a blank slab
-	dd if=/dev/zero bs=8M skip=0 count=1 status=none | tr '\000' '\377' > $@
+	dd if=/dev/zero bs=1M count=$(FLASH_SIZE_MB) status=none | tr '\000' '\377' > $@
 	# add bootloader partition
 	dd if=$(U_BOOT_BIN) bs=$(U_BOOT_BIN_SIZE) seek=$(U_BOOT_OFFSET)B count=1 of=$@ conv=notrunc status=none
 	# add U-Boot environment partition only if it does not overlap the bootloader payload
@@ -273,7 +273,8 @@ $(U_BOOT_ENV_TXT): $(ROOTFS_BIN) $(BR2_EXTERNAL)/configs/common.uenv.txt $(CAMER
 	for file in $(THINGINO_USER_UENV_FILES); do \
 		grep -v '^#' "$$file" | awk NF | tee -a $@; \
 	done
-	sort -u -o $@ $@
+	# Camera and user settings override earlier defaults by key.
+	awk -F= '{ entries[$$1] = $$0 } END { for (key in entries) print entries[key] }' $@ | sort -o $@
 	# Remove any existing mtdparts and bootcmd lines (will be regenerated with aligned sizes)
 	sed -i '/^mtdparts=/d; /^bootcmd=/d; /^kern_addr=/d; /^kern_size=/d; /^data_addr=/d; /^data_size=/d; /^overlay_wipe=/d' $@
 	echo 'overlay_wipe=echo \"wiping overlay\"; sf probe && sf erase $${data_addr} $${data_size} && echo \"overlay wipe done\"' >> $@

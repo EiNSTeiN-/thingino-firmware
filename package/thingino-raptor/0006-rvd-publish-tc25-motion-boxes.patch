@@ -1,0 +1,113 @@
+From: Francois Chagnon <fc@francoischagnon.net>
+Subject: [PATCH] Publish TC25 motion boxes from the T31 HAL
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+---
+--- a/rvd/rvd.h
++++ b/rvd/rvd.h
+@@ -204,6 +204,7 @@
+ 	int ivs_fs_chn;	    /* framesource channel IVS is bound to */
+ 	bool ivs_persondet; /* true = persondet/jzdl algo */
+ 	bool ivs_base_move; /* true = base_move algo (vs move) */
++	bool ivs_tc25_motion;
+ 	bool ivs_jzdl;	    /* true = standalone JZDL inference */
+ 	void *jzdl_handle;  /* opaque JZDL context */
+ 	int jzdl_interval_ms; /* [motion] detect_interval_ms, 0 = every frame */
+--- a/rvd/rvd_ivs.c
++++ b/rvd/rvd_ivs.c
+@@ -113,6 +113,8 @@
+ 
+ 	void *algo_handle = NULL;
+ 	st->ivs_persondet = false;
++	st->ivs_base_move = false;
++	st->ivs_tc25_motion = false;
+ 
+ #ifdef IVS_DETECT
+ 	if (strcmp(algo, "yolo") == 0) {
+@@ -153,6 +155,10 @@
+ 			algo_handle = st->ops->ivs_create_persondet_interface(st->hal_ctx, &pp);
+ 		if (algo_handle)
+ 			st->ivs_persondet = true;
++	} else if (strcmp(algo, "tc25") == 0) {
++		if (st->ops->ivs_create_tc25_motion)
++			algo_handle = st->ops->ivs_create_tc25_motion(st->hal_ctx, w, h);
++		st->ivs_tc25_motion = algo_handle != NULL;
+ 	} else if (strcmp(algo, "base_move") == 0) {
+ 		rss_ivs_base_move_param_t bp = {0};
+ 		bp.skip_frame_count = skip;
+@@ -277,6 +283,8 @@
+ err_iface:
+ 	if (st->ivs_persondet)
+ 		RSS_HAL_CALL(st->ops, ivs_destroy_persondet_interface, st->hal_ctx, algo_handle);
++	else if (st->ivs_tc25_motion)
++		RSS_HAL_CALL(st->ops, ivs_destroy_tc25_motion, st->hal_ctx, algo_handle);
+ 	else if (st->ivs_base_move)
+ 		RSS_HAL_CALL(st->ops, ivs_destroy_base_move_interface, st->hal_ctx, algo_handle);
+ 	else
+@@ -317,6 +325,8 @@
+ 		if (st->ivs_persondet)
+ 			RSS_HAL_CALL(st->ops, ivs_destroy_persondet_interface, st->hal_ctx,
+ 				     st->ivs_algo_handle);
++		else if (st->ivs_tc25_motion)
++			RSS_HAL_CALL(st->ops, ivs_destroy_tc25_motion, st->hal_ctx, st->ivs_algo_handle);
+ 		else if (st->ivs_base_move)
+ 			RSS_HAL_CALL(st->ops, ivs_destroy_base_move_interface, st->hal_ctx,
+ 				     st->ivs_algo_handle);
+@@ -451,6 +461,18 @@
+ 			RSS_DEBUG("IVS: motion stopped");
+ 		}
+ 	}
++}
++
++static void ivs_process_tc25_result(rvd_state_t *st, const rss_ivs_detect_result_t *result)
++{
++	int64_t now = rss_timestamp_us();
++	pthread_mutex_lock(&st->ivs_det_lock);
++	st->ivs_detections = *result;
++	st->ivs_detections.timestamp = now;
++	pthread_mutex_unlock(&st->ivs_det_lock);
++	if (result->count)
++		atomic_store(&st->ivs_motion_ts, now);
++	atomic_store(&st->ivs_motion, result->count > 0);
+ }
+ 
+ static void ivs_process_persondet_result(rvd_state_t *st, void *result)
+@@ -656,7 +678,8 @@
+ 		break;
+ 	}
+ 
+-	RSS_INFO("IVS poll thread started (algo=%s)", st->ivs_persondet ? "persondet" : "move");
++	RSS_INFO("IVS poll thread started (algo=%s)", st->ivs_persondet ? "persondet" :
++	         (st->ivs_tc25_motion ? "tc25" : "move"));
+ 
+ 	while (rss_running(st->running) && atomic_load(&st->ivs_active)) {
+ 		int ret = RSS_HAL_CALL(st->ops, ivs_poll_result, st->hal_ctx, st->ivs_chn, 1000);
+@@ -670,6 +693,8 @@
+ 
+ 		if (st->ivs_persondet)
+ 			ivs_process_persondet_result(st, result);
++		else if (st->ivs_tc25_motion)
++			ivs_process_tc25_result(st, result);
+ 		else
+ 			ivs_process_move_result(st, result);
+ 
+--- a/rvd/rvd_ctrl.c
++++ b/rvd/rvd_ctrl.c
+@@ -1422,6 +1422,8 @@
+ 	}
+ 
+ 	if (strcmp(cmd, "ivs-set-sensitivity") == 0) {
++		if (st->ivs_tc25_motion)
++			return rss_ctrl_resp_error(resp, resp_size, "TC25 uses stock motion parameters");
+ 		int sens = -1;
+ 		if (rss_json_get_int(cmd_json, "value", &sens) == 0 &&
+ 		    atomic_load(&st->ivs_active) && sens >= 0 && sens <= 4) {
+@@ -1442,6 +1444,8 @@
+ 	}
+ 
+ 	if (strcmp(cmd, "ivs-set-skip-frames") == 0) {
++		if (st->ivs_tc25_motion)
++			return rss_ctrl_resp_error(resp, resp_size, "TC25 uses stock motion parameters");
+ 		int val = -1;
+ 		if (rss_json_get_int(cmd_json, "value", &val) == 0 &&
+ 		    atomic_load(&st->ivs_active) && val >= 0) {

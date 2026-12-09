@@ -1,0 +1,677 @@
+From: Francois Chagnon <fc@francoischagnon.net>
+Subject: [PATCH] Support TC25 pixel motion in the T31 IVS pipeline
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+---
+--- a/Makefile
++++ b/Makefile
+@@ -123,6 +123,10 @@
+               src/hal_ivs.c \
+               src/hal_memory.c
+ 
++ifeq ($(PLATFORM),T31)
++VIDEO_SRCS += src/tc25-motion.c src/tc25-motion-ivs.c
++endif
++
+ ifeq ($(V4L2_OPENIMP),1)
+ VIDEO_SRCS += src/hal_v4l2.c
+ CFLAGS += -DV4L2_OPENIMP
+--- a/include/raptor_hal.h
++++ b/include/raptor_hal.h
+@@ -1293,6 +1293,10 @@
+     void *(*mem_pool_phys_to_virt)(void *ctx, uint32_t phys_addr);
+     uint32_t (*mem_pool_virt_to_phys)(void *ctx, void *virt_addr);
+ 
++    /* TC25 stock motion on the 640x360 IVS input. Results are rss_ivs_detect_result_t. */
++    void *(*ivs_create_tc25_motion)(void *ctx, int width, int height);
++    int (*ivs_destroy_tc25_motion)(void *ctx, void *handle);
++
+ } rss_hal_ops_t;
+ 
+ /* ================================================================
+--- a/src/hal_common.c
++++ b/src/hal_common.c
+@@ -473,6 +473,10 @@
+ #ifdef PERSONDET
+ extern void *hal_ivs_create_persondet_interface(void *ctx, void *param);
+ extern int hal_ivs_destroy_persondet_interface(void *ctx, void *handle);
++#ifdef PLATFORM_T31
++extern void *hal_ivs_create_tc25_motion(void *ctx, int width, int height);
++extern int hal_ivs_destroy_tc25_motion(void *ctx, void *handle);
++#endif
+ #endif
+ /* JZDL uses standalone API (hal_jzdl_create/detect/destroy), not IVS interface */
+ static void *hal_ivs_create_jzdl_stub(void *ctx, void *param)
+@@ -1293,6 +1297,10 @@
+ #ifdef PERSONDET
+     .ivs_create_persondet_interface = hal_ivs_create_persondet_interface,
+     .ivs_destroy_persondet_interface = hal_ivs_destroy_persondet_interface,
++#ifdef PLATFORM_T31
++    .ivs_create_tc25_motion = hal_ivs_create_tc25_motion,
++    .ivs_destroy_tc25_motion = hal_ivs_destroy_tc25_motion,
++#endif
+ #endif
+     .ivs_create_jzdl_interface = hal_ivs_create_jzdl_stub,
+     .ivs_destroy_jzdl_interface = hal_ivs_destroy_jzdl_stub,
+--- /dev/null
++++ b/src/motion-pixel-mask.h
+@@ -0,0 +1,42 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef TC25_MOTION_PIXEL_MASK_H
++#define TC25_MOTION_PIXEL_MASK_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++static inline void motion_morphology(const uint8_t *input, uint8_t *output,
++                                     size_t width, size_t height, unsigned invert)
++{
++    for (size_t y = 0; y < height; y++) {
++        const uint8_t *center = input + y * width;
++        const uint8_t *above = y > 0 ? center - width : center;
++        const uint8_t *below = y + 1 < height ? center + width : center;
++        uint8_t *row = output + y * width;
++        unsigned left = 0;
++        unsigned here = (above[0] ^ invert) | (center[0] ^ invert) | (below[0] ^ invert);
++        for (size_t x = 1; x < width; x++) {
++            unsigned right = (above[x] ^ invert) | (center[x] ^ invert) | (below[x] ^ invert);
++            row[x - 1] = (left | here | right) ^ invert;
++            left = here;
++            here = right;
++        }
++        row[width - 1] = (left | here) ^ invert;
++    }
++}
++
++/* The T31 MXU path at sensitivity 3 expands the thresholded mask and closes gaps. */
++static inline void motion_pixel_mask(const uint8_t *previous, const uint8_t *current,
++                                     uint8_t *temporary, uint8_t *mask,
++                                     size_t width, size_t height, int threshold)
++{
++    for (size_t i = 0; i < width * height; i++) {
++        int delta = (int)current[i] - previous[i];
++        temporary[i] = delta > threshold || delta < -threshold;
++    }
++    motion_morphology(temporary, mask, width, height, 0);
++    motion_morphology(mask, temporary, width, height, 0);
++    motion_morphology(temporary, mask, width, height, 1);
++}
++
++#endif
+--- /dev/null
++++ b/src/tc25-motion.c
+@@ -0,0 +1,356 @@
++/* SPDX-License-Identifier: MIT */
++#include "tc25-motion.h"
++#include "motion-pixel-mask.h"
++
++#include <stdbool.h>
++#include <stdlib.h>
++#include <string.h>
++
++enum {
++    width = TC25_MOTION_WIDTH,
++    height = TC25_MOTION_HEIGHT,
++    pixels = width * height,
++    luma_threshold = 26,
++    largest_gap = 7,
++    track_window = 6,
++    min_observations = 4,
++};
++
++enum pixel_state {
++    BACKGROUND,
++    CHANGED,
++    LABELED,
++    EXTERIOR,
++};
++
++struct observation {
++    struct tc25_motion_box box;
++    unsigned int age;
++};
++
++struct track {
++    size_t count;
++    struct observation observations[track_window];
++};
++
++struct tc25_motion {
++    uint8_t previous[pixels];
++    uint8_t current[pixels];
++    uint8_t temporary[pixels];
++    uint8_t mask[pixels];
++    uint32_t queue[pixels];
++    struct tc25_motion_box *components;
++    size_t component_count, component_capacity;
++    size_t *parents;
++    size_t parent_capacity;
++    struct track *tracks;
++    size_t track_count, track_capacity;
++    bool have_previous;
++};
++
++static int min(int a, int b) { return a < b ? a : b; }
++static int max(int a, int b) { return a > b ? a : b; }
++
++static int area(struct tc25_motion_box box)
++{
++    return (box.x1 - box.x0) * (box.y1 - box.y0);
++}
++
++static struct tc25_motion_box enclosing(struct tc25_motion_box a, struct tc25_motion_box b)
++{
++    return (struct tc25_motion_box){min(a.x0, b.x0), min(a.y0, b.y0),
++                                    max(a.x1, b.x1), max(a.y1, b.y1)};
++}
++
++static bool same_box(struct tc25_motion_box a, struct tc25_motion_box b)
++{
++    return a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1;
++}
++
++static void *reserve(void *data, size_t *capacity, size_t wanted, size_t element)
++{
++    if (wanted <= *capacity)
++        return data;
++    size_t next = *capacity ? *capacity * 2 : 16;
++    if (next < wanted)
++        next = wanted;
++    void *grown = realloc(data, next * element);
++    if (grown)
++        *capacity = next;
++    return grown;
++}
++
++static void enqueue(struct tc25_motion *motion, size_t *tail, int x, int y,
++                    enum pixel_state from, enum pixel_state to)
++{
++    uint32_t point = y * width + x;
++    if (motion->mask[point] == from) {
++        motion->mask[point] = to;
++        motion->queue[(*tail)++] = point;
++    }
++}
++
++/* External contours use an eight-connected foreground and its four-connected background. */
++static void mark_exterior(struct tc25_motion *motion)
++{
++    size_t tail = 0;
++    for (int x = 0; x < width; x++) {
++        enqueue(motion, &tail, x, 0, BACKGROUND, EXTERIOR);
++        enqueue(motion, &tail, x, height - 1, BACKGROUND, EXTERIOR);
++    }
++    for (int y = 0; y < height; y++) {
++        enqueue(motion, &tail, 0, y, BACKGROUND, EXTERIOR);
++        enqueue(motion, &tail, width - 1, y, BACKGROUND, EXTERIOR);
++    }
++    for (size_t head = 0; head < tail; head++) {
++        uint32_t point = motion->queue[head];
++        int x = point % width, y = point / width;
++        if (x > 0)
++            enqueue(motion, &tail, x - 1, y, BACKGROUND, EXTERIOR);
++        if (x < width - 1)
++            enqueue(motion, &tail, x + 1, y, BACKGROUND, EXTERIOR);
++        if (y > 0)
++            enqueue(motion, &tail, x, y - 1, BACKGROUND, EXTERIOR);
++        if (y < height - 1)
++            enqueue(motion, &tail, x, y + 1, BACKGROUND, EXTERIOR);
++    }
++}
++
++static bool component(struct tc25_motion *motion, int x, int y, struct tc25_motion_box *box)
++{
++    size_t tail = 0;
++    bool external = false;
++    *box = (struct tc25_motion_box){x, y, x + 1, y + 1};
++    enqueue(motion, &tail, x, y, CHANGED, LABELED);
++    for (size_t head = 0; head < tail; head++) {
++        uint32_t point = motion->queue[head];
++        x = point % width;
++        y = point / width;
++        *box = enclosing(*box, (struct tc25_motion_box){x, y, x + 1, y + 1});
++        if (x == 0 || x == width - 1 || y == 0 || y == height - 1)
++            external = true;
++        for (int py = max(0, y - 1); py <= min(height - 1, y + 1); py++) {
++            for (int px = max(0, x - 1); px <= min(width - 1, x + 1); px++) {
++                if (motion->mask[py * width + px] == EXTERIOR && (py == y || px == x))
++                    external = true;
++                enqueue(motion, &tail, px, py, CHANGED, LABELED);
++            }
++        }
++    }
++    return external;
++}
++
++static bool dense_enough(const uint8_t *mask, struct tc25_motion_box box)
++{
++    int count = 0;
++    for (int y = box.y0; y < box.y1; y++) {
++        for (int x = box.x0; x < box.x1; x++) {
++            uint8_t value = mask[y * width + x];
++            count += value == CHANGED || value == LABELED;
++        }
++    }
++    return count * 20 >= area(box);
++}
++
++static int find_components(struct tc25_motion *motion)
++{
++    motion->component_count = 0;
++    if (!memchr(motion->mask, CHANGED, pixels))
++        return 0;
++    mark_exterior(motion);
++    for (int y = 0; y < height; y++) {
++        for (int x = 0; x < width; x++) {
++            if (motion->mask[y * width + x] != CHANGED)
++                continue;
++            struct tc25_motion_box box;
++            if (!component(motion, x, y, &box) || box.x1 - box.x0 < 8 || box.y1 - box.y0 < 8 ||
++                !dense_enough(motion->mask, box))
++                continue;
++            struct tc25_motion_box *boxes = reserve(motion->components, &motion->component_capacity,
++                                                    motion->component_count + 1, sizeof(*boxes));
++            if (!boxes)
++                return -1;
++            motion->components = boxes;
++            boxes[motion->component_count++] = box;
++        }
++    }
++    return 0;
++}
++
++static size_t root(size_t *parents, size_t index)
++{
++    while (parents[index] != index) {
++        parents[index] = parents[parents[index]];
++        index = parents[index];
++    }
++    return index;
++}
++
++static int group_components(struct tc25_motion *motion)
++{
++    size_t count = motion->component_count;
++    if (count < 2)
++        return 0;
++    size_t *parents = reserve(motion->parents, &motion->parent_capacity, count, sizeof(*parents));
++    if (!parents)
++        return -1;
++    motion->parents = parents;
++    struct tc25_motion_box *boxes = motion->components;
++    for (size_t i = 0; i < count; i++)
++        parents[i] = i;
++    for (size_t i = 0; i < count; i++) {
++        for (size_t j = i + 1; j < count; j++) {
++            struct tc25_motion_box a = boxes[i], b = boxes[j];
++            if (max(a.x0, b.x0) - min(a.x1, b.x1) > largest_gap ||
++                max(a.y0, b.y0) - min(a.y1, b.y1) > largest_gap)
++                continue;
++            size_t first = root(parents, i), second = root(parents, j);
++            if (first < second)
++                parents[second] = first;
++            else
++                parents[first] = second;
++        }
++    }
++    for (size_t i = 0; i < count; i++) {
++        size_t first = root(parents, i);
++        if (first != i)
++            boxes[first] = enclosing(boxes[first], boxes[i]);
++    }
++    size_t out = 0;
++    for (size_t i = 0; i < count; i++) {
++        if (parents[i] == i)
++            boxes[out++] = boxes[i];
++    }
++    motion->component_count = out;
++    return 0;
++}
++
++static void age_tracks(struct tc25_motion *motion)
++{
++    size_t live = 0;
++    for (size_t i = 0; i < motion->track_count; i++) {
++        struct track *track = &motion->tracks[i];
++        size_t count = 0;
++        for (size_t j = 0; j < track->count; j++) {
++            struct observation entry = track->observations[j];
++            if (++entry.age < track_window)
++                track->observations[count++] = entry;
++        }
++        track->count = count;
++        if (count)
++            motion->tracks[live++] = *track;
++    }
++    motion->track_count = live;
++}
++
++static bool match_component(struct track *track, struct tc25_motion_box box)
++{
++    for (size_t i = 0; i < track->count; i++) {
++        struct observation *entry = &track->observations[i];
++        struct tc25_motion_box old = entry->box;
++        int overlap_width = min(box.x1, old.x1) - max(box.x0, old.x0);
++        int overlap_height = min(box.y1, old.y1) - max(box.y0, old.y0);
++        if (overlap_width <= 0 || overlap_height <= 0)
++            continue;
++        int overlap = overlap_width * overlap_height;
++        struct tc25_motion_box joined = enclosing(box, old);
++        if (entry->age == 0 && overlap * 3 >= area(joined)) {
++            entry->box = joined;
++            return true;
++        }
++        if (overlap * 2 >= area(joined)) {
++            if (track->count == track_window)
++                return true;
++            track->observations[track->count++] = (struct observation){.box = box};
++            return true;
++        }
++    }
++    return false;
++}
++
++static int update_tracks(struct tc25_motion *motion)
++{
++    age_tracks(motion);
++    for (size_t i = 0; i < motion->component_count; i++) {
++        struct tc25_motion_box box = motion->components[i];
++        if (box.x1 - box.x0 < 16 || box.y1 - box.y0 < 16)
++            continue;
++        bool matched = false;
++        for (size_t j = 0; j < motion->track_count; j++)
++            matched |= match_component(&motion->tracks[j], box);
++        if (matched)
++            continue;
++        struct track *tracks = reserve(motion->tracks, &motion->track_capacity,
++                                       motion->track_count + 1, sizeof(*tracks));
++        if (!tracks)
++            return -1;
++        motion->tracks = tracks;
++        tracks[motion->track_count++] = (struct track){.count = 1, .observations = {{.box = box}}};
++    }
++    return 0;
++}
++
++static void collect_results(const struct tc25_motion *motion, struct tc25_motion_result *result)
++{
++    for (size_t i = 0; i < motion->track_count && result->count < TC25_MOTION_MAX_BOXES; i++) {
++        const struct track *track = &motion->tracks[i];
++        if (track->count < min_observations)
++            continue;
++        struct tc25_motion_box box = track->observations[track->count - 1].box;
++        if (box.x1 - box.x0 < 8 || box.y1 - box.y0 < 16)
++            continue;
++        bool duplicate = false;
++        for (size_t j = 0; j < result->count; j++)
++            duplicate |= same_box(result->boxes[j], box);
++        if (!duplicate)
++            result->boxes[result->count++] = box;
++    }
++}
++
++struct tc25_motion *tc25_motion_create(void)
++{
++    return calloc(1, sizeof(struct tc25_motion));
++}
++
++void tc25_motion_reset(struct tc25_motion *motion)
++{
++    if (motion) {
++        motion->have_previous = false;
++        motion->track_count = 0;
++    }
++}
++
++void tc25_motion_destroy(struct tc25_motion *motion)
++{
++    if (!motion)
++        return;
++    free(motion->tracks);
++    free(motion->parents);
++    free(motion->components);
++    free(motion);
++}
++
++int tc25_motion_process(struct tc25_motion *motion, const uint8_t *luma, size_t stride,
++                        struct tc25_motion_result *result)
++{
++    if (!motion || !luma || stride < width || !result)
++        return -1;
++    result->count = 0;
++    for (int y = 0; y < height; y++)
++        memcpy(motion->current + y * width, luma + y * stride, width);
++    int status = 0;
++    if (motion->have_previous) {
++        motion_pixel_mask(motion->previous, motion->current, motion->temporary, motion->mask,
++                          width, height, luma_threshold);
++        if (find_components(motion) < 0 || group_components(motion) < 0 ||
++            group_components(motion) < 0 || update_tracks(motion) < 0) {
++            motion->track_count = 0;
++            status = -1;
++        } else {
++            collect_results(motion, result);
++        }
++    }
++    memcpy(motion->previous, motion->current, pixels);
++    motion->have_previous = true;
++    return status;
++}
+--- /dev/null
++++ b/src/tc25-motion.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef TC25_MOTION_H
++#define TC25_MOTION_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++enum { TC25_MOTION_WIDTH = 640, TC25_MOTION_HEIGHT = 360, TC25_MOTION_MAX_BOXES = 8 };
++
++struct tc25_motion;
++
++struct tc25_motion_box {
++    int x0, y0, x1, y1;
++};
++
++struct tc25_motion_result {
++    size_t count;
++    struct tc25_motion_box boxes[TC25_MOTION_MAX_BOXES];
++};
++
++struct tc25_motion *tc25_motion_create(void);
++void tc25_motion_reset(struct tc25_motion *motion);
++void tc25_motion_destroy(struct tc25_motion *motion);
++
++/* The caller provides a 640x360 luma plane. The right and bottom edges are exclusive. */
++int tc25_motion_process(struct tc25_motion *motion, const uint8_t *luma, size_t stride,
++                        struct tc25_motion_result *result);
++
++#endif
+--- /dev/null
++++ b/src/tc25-motion-ivs.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef TC25_MOTION_IVS_H
++#define TC25_MOTION_IVS_H
++
++#include <imp/imp_ivs.h>
++
++IMPIVSInterface *tc25_motion_ivs_create(void);
++void tc25_motion_ivs_destroy(IMPIVSInterface *interface);
++
++#endif
+--- /dev/null
++++ b/src/tc25-motion-ivs.c
+@@ -0,0 +1,159 @@
++/* SPDX-License-Identifier: MIT */
++#include "tc25-motion-ivs.h"
++#include "tc25-motion.h"
++#include "raptor_hal.h"
++
++#include <pthread.h>
++#include <stdlib.h>
++
++enum { result_slots = 6 };
++
++struct tc25_ivs {
++    IMPIVSInterface interface;
++    pthread_mutex_t lock;
++    struct tc25_motion *motion;
++    rss_ivs_detect_result_t results[result_slots];
++    rss_ivs_detect_result_t delivery;
++    unsigned head, count, generation;
++    bool borrowed;
++};
++
++static int motion_init(IMPIVSInterface *interface)
++{
++    struct tc25_ivs *ivs = interface->priv;
++    ivs->motion = tc25_motion_create();
++    return ivs->motion ? 0 : -1;
++}
++
++static void motion_exit(IMPIVSInterface *interface)
++{
++    struct tc25_ivs *ivs = interface->priv;
++    tc25_motion_destroy(ivs->motion);
++    ivs->motion = NULL;
++}
++
++static int motion_preprocess(IMPIVSInterface *interface, IMPFrameInfo *frame)
++{
++    (void)interface;
++    return frame && frame->virAddr && frame->width == TC25_MOTION_WIDTH &&
++           frame->height == TC25_MOTION_HEIGHT && frame->size >= frame->width * frame->height ? 0 : -1;
++}
++
++static int motion_process(IMPIVSInterface *interface, IMPFrameInfo *frame)
++{
++    struct tc25_ivs *ivs = interface->priv;
++    struct tc25_motion_result result = {0};
++    void *address = (void *)(uintptr_t)frame->virAddr;
++    pthread_mutex_lock(&ivs->lock);
++    unsigned generation = ivs->generation;
++    int status = tc25_motion_process(ivs->motion, address, frame->width, &result);
++    pthread_mutex_unlock(&ivs->lock);
++    if (IMP_IVS_ReleaseData(address) < 0 || status < 0)
++        return -1;
++
++    pthread_mutex_lock(&ivs->lock);
++    if (ivs->count == result_slots || generation != ivs->generation) {
++        pthread_mutex_unlock(&ivs->lock);
++        return 1;
++    }
++    rss_ivs_detect_result_t *queued = &ivs->results[(ivs->head + ivs->count) % result_slots];
++    queued->count = (int)result.count;
++    for (size_t i = 0; i < result.count; i++) {
++        struct tc25_motion_box box = result.boxes[i];
++        queued->detections[i] = (rss_ivs_detection_t){
++            .box = {box.x0, box.y0, box.x1 - 1, box.y1 - 1},
++            .confidence = 1.0f,
++            .class_id = -1,
++        };
++    }
++    ivs->count++;
++    pthread_mutex_unlock(&ivs->lock);
++    return 0;
++}
++
++static int motion_get(IMPIVSInterface *interface, void **result)
++{
++    struct tc25_ivs *ivs = interface->priv;
++    pthread_mutex_lock(&ivs->lock);
++    *result = NULL;
++    if (ivs->count && !ivs->borrowed) {
++        ivs->delivery = ivs->results[ivs->head];
++        ivs->head = (ivs->head + 1) % result_slots;
++        ivs->count--;
++        ivs->borrowed = true;
++        *result = &ivs->delivery;
++    }
++    pthread_mutex_unlock(&ivs->lock);
++    return *result ? 0 : -1;
++}
++
++static int motion_release(IMPIVSInterface *interface, void *result)
++{
++    struct tc25_ivs *ivs = interface->priv;
++    pthread_mutex_lock(&ivs->lock);
++    if (!ivs->borrowed || result != &ivs->delivery) {
++        pthread_mutex_unlock(&ivs->lock);
++        return -1;
++    }
++    ivs->borrowed = false;
++    pthread_mutex_unlock(&ivs->lock);
++    return 0;
++}
++
++static int motion_flush(IMPIVSInterface *interface)
++{
++    struct tc25_ivs *ivs = interface->priv;
++    pthread_mutex_lock(&ivs->lock);
++    ivs->head = 0;
++    ivs->count = 0;
++    ivs->generation++;
++    tc25_motion_reset(ivs->motion);
++    pthread_mutex_unlock(&ivs->lock);
++    return 0;
++}
++
++IMPIVSInterface *tc25_motion_ivs_create(void)
++{
++    struct tc25_ivs *ivs = calloc(1, sizeof(*ivs));
++    if (!ivs)
++        return NULL;
++    if (pthread_mutex_init(&ivs->lock, NULL) != 0) {
++        free(ivs);
++        return NULL;
++    }
++    ivs->interface = (IMPIVSInterface){
++        .pixfmt = PIX_FMT_NV12,
++        .init = motion_init,
++        .exit = motion_exit,
++        .preProcessSync = motion_preprocess,
++        .processAsync = motion_process,
++        .getResult = motion_get,
++        .releaseResult = motion_release,
++        .flushFrame = motion_flush,
++        .priv = ivs,
++    };
++    return &ivs->interface;
++}
++
++void tc25_motion_ivs_destroy(IMPIVSInterface *interface)
++{
++    struct tc25_ivs *ivs = interface->priv;
++    motion_exit(interface);
++    pthread_mutex_destroy(&ivs->lock);
++    free(ivs);
++}
++
++void *hal_ivs_create_tc25_motion(void *ctx, int width, int height)
++{
++    (void)ctx;
++    if (width != TC25_MOTION_WIDTH || height != TC25_MOTION_HEIGHT)
++        return NULL;
++    return tc25_motion_ivs_create();
++}
++
++int hal_ivs_destroy_tc25_motion(void *ctx, void *handle)
++{
++    (void)ctx;
++    tc25_motion_ivs_destroy(handle);
++    return 0;
++}
+--- a/src/hal_v4l2.c
++++ b/src/hal_v4l2.c
+@@ -1071,6 +1071,8 @@
+     ops->ivs_destroy_jzdl_interface = NULL;
+     ops->ivs_destroy_move_interface = NULL;
+     ops->ivs_destroy_persondet_interface = NULL;
++    ops->ivs_create_tc25_motion = NULL;
++    ops->ivs_destroy_tc25_motion = NULL;
+     ops->ivs_get_param = NULL;
+     ops->ivs_get_result = NULL;
+     ops->ivs_poll_result = NULL;

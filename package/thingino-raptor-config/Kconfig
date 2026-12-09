@@ -2014,7 +2014,7 @@ config RAPTOR_MOTION_ENABLED_FALSE
 endchoice
 
 config RAPTOR_MOTION_ALGORITHM
-	string "algorithm (move/base_move/persondet/yolo, default move)"
+	string "algorithm (move/base_move/persondet/yolo/tc25, default move)"
 	default ""
 
 config RAPTOR_MOTION_SENSITIVITY

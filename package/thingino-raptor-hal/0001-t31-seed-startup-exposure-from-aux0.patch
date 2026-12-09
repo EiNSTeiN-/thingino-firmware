@@ -1,0 +1,113 @@
+Subject: [PATCH] hal: seed T31 auto exposure from the AUX0 startup table
+
+An optional board table supplies the initial exposure before enabling
+the sensor. The ISP consumes it during the first automatic exposure
+update. Leave the default path available if the data or control is absent.
+
+diff --git a/src/hal_common.c b/src/hal_common.c
+--- a/src/hal_common.c
++++ b/src/hal_common.c
+@@ -8,6 +8,10 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#if defined(PLATFORM_T31) && defined(HAL_MODULE_VIDEO) && !defined(_GNU_SOURCE)
++#define _GNU_SOURCE
++#endif
++
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -15,6 +19,13 @@
+ #include <unistd.h>
+ #include <syslog.h>
+ #include <errno.h>
++
++#if defined(PLATFORM_T31) && defined(HAL_MODULE_VIDEO)
++#include <endian.h>
++#include <fcntl.h>
++#include <linux/videodev2.h>
++#include <sys/ioctl.h>
++#endif
+ 
+ #include "hal_internal.h"
+ 
+@@ -1396,6 +1407,68 @@
+  * SYSTEM LIFECYCLE: init / deinit
+  * ================================================================ */
+ 
++#if defined(PLATFORM_T31) && defined(HAL_MODULE_VIDEO)
++/* The vendor T31 control sets ae_ev_init_strict and arms one AE update. */
++#define T31_CID_START_EV 0x080000e6u
++#define T31_START_EV_ENTRIES 485u
++#define T31_START_EV_STEP_MV 10u
++#define JZ_ADC_ENABLE 0
++#define JZ_ADC_DISABLE 1
++
++static int hal_t31_read_aux0(void)
++{
++    int fd = open("/dev/jz_adc_aux_0", O_RDONLY | O_CLOEXEC);
++    int millivolts = -1;
++
++    if (fd < 0)
++        return millivolts;
++    if (ioctl(fd, JZ_ADC_ENABLE) == 0) {
++        if (read(fd, &millivolts, sizeof(millivolts)) != sizeof(millivolts))
++            millivolts = -1;
++        ioctl(fd, JZ_ADC_DISABLE);
++    }
++    close(fd);
++    return millivolts;
++}
++
++static void hal_t31_seed_exposure(void)
++{
++    const char *path = getenv("RSS_T31_STARTUP_AE_TABLE");
++    uint32_t ev = 0;
++
++    if (!path || !*path)
++        return;
++    int fd = open(path, O_RDONLY | O_CLOEXEC);
++    if (fd < 0) {
++        if (errno != ENOENT)
++            HAL_LOG_WARN("startup AE table: %s", strerror(errno));
++        return;
++    }
++
++    int millivolts = hal_t31_read_aux0();
++    unsigned int entry = (unsigned int)millivolts / T31_START_EV_STEP_MV;
++    if (millivolts >= 0 && entry < T31_START_EV_ENTRIES &&
++        pread(fd, &ev, sizeof(ev), entry * sizeof(ev)) != sizeof(ev))
++        ev = 0;
++    close(fd);
++    ev = le32toh(ev);
++    if (ev == 0 || ev > INT32_MAX)
++        return;
++
++    fd = open("/dev/isp-m0", O_RDWR | O_CLOEXEC);
++    if (fd < 0) {
++        HAL_LOG_WARN("startup AE control: %s", strerror(errno));
++        return;
++    }
++    struct v4l2_control ctrl = { .id = T31_CID_START_EV, .value = (int32_t)ev };
++    if (ioctl(fd, VIDIOC_S_CTRL, &ctrl) == 0)
++        HAL_LOG_INFO("startup AE: AUX0 %d mV, EV %u", millivolts, ev);
++    else
++        HAL_LOG_WARN("startup AE control: %s", strerror(errno));
++    close(fd);
++}
++#endif
++
+ /*
+  * hal_init -- full hardware init sequence.
+  *
+@@ -1536,6 +1609,9 @@
+ #else
+     /* T20/T21/T30/T31: single sensor only */
+     HAL_CHECK(IMP_ISP_AddSensor(&c->imp_sensors[0]), err_isp_close);
++#if defined(PLATFORM_T31) && defined(HAL_MODULE_VIDEO)
++    hal_t31_seed_exposure();
++#endif
+     HAL_CHECK(IMP_ISP_EnableSensor(), err_del_sensors);
+ #endif
+ 

@@ -168,7 +168,8 @@ rebuild-uboot: force-config
 	@$(TEAL) "$@"
 	rm -f $(U_BOOT_ENV_TXT)
 	$(MAKE) $(U_BOOT_ENV_TXT)
-	$(call thingino_run_build,$(BR2_MAKE) $(BR2_MAKE_JOBS) host-libyaml host-uboot-tools uboot-dirclean uboot)
+	$(call thingino_run_build,$(BR2_MAKE) uboot-dirclean)
+	$(call thingino_run_build,$(BR2_MAKE) $(BR2_MAKE_JOBS) host-libyaml host-uboot-tools uboot)
 
 # rebuild-<pkg> stops after -reinstall: target-finalize is the slow step and
 # this target exists for fast iteration. Run 'make pack' to finalize; it pulls

@@ -337,7 +337,8 @@ ifeq ($(SOC_VENDOR),sigmastar)
 	@touch $@
 else
 	$(info -------------------------------- $@ (rebuilding with actual partition sizes))
-	$(call thingino_run_build,$(BR2_MAKE) $(BR2_MAKE_JOBS) host-libyaml host-uboot-tools uboot-dirclean uboot)
+	$(call thingino_run_build,$(BR2_MAKE) uboot-dirclean)
+	$(call thingino_run_build,$(BR2_MAKE) $(BR2_MAKE_JOBS) host-libyaml host-uboot-tools uboot)
 endif
 
 $(UB_ENV_BIN): $(U_BOOT_ENV_TXT)

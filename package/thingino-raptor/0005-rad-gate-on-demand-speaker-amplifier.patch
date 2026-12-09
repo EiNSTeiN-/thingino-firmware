@@ -1,0 +1,159 @@
+rad: gate the on-demand T31 amplifier around playback
+
+Keep the audio device and AEC path initialized while allowing the
+external amplifier to follow playback. When the codec has opted in,
+enable the amplifier before sending a frame. Disable it after a
+drain, ring idle, flush, rate reset, or playback thread shutdown.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+--- a/rad/rad_main.c
++++ b/rad/rad_main.c
+@@ -24,6 +24,7 @@
+ #include <time.h>
+ #include <unistd.h>
+ #include <errno.h>
++#include <fcntl.h>
+ 
+ #include <pthread.h>
+ #include <sys/select.h>
+@@ -49,6 +50,9 @@
+ 	_Atomic int flush;
+ 	_Atomic int rate_pending;
+ 	_Atomic int sample_rate;
++	bool speaker_on_demand;
++	bool speaker_active;
++	bool speaker_gate_error;
+ 	/* ao-drain handshake: the ctrl handler requests, the AO thread
+ 	 * executes (AO channel calls must come from the owning thread) */
+ 	_Atomic int drain_requested;
+@@ -1068,13 +1072,50 @@
+ 
+ /* ── AO playback thread: reads from speaker ring, sends to hardware ── */
+ 
++static bool ao_has_speaker_gate(void)
++{
++	FILE *setting = fopen("/sys/module/audio/parameters/spk_on_demand", "r");
++	if (!setting)
++		return false;
++
++	int value = fgetc(setting);
++	fclose(setting);
++	return value == 'Y';
++}
++
++static void ao_set_speaker_gate(ao_thread_ctx_t *ctx, bool active)
++{
++	if (!ctx->speaker_on_demand || ctx->speaker_active == active)
++		return;
++
++	int fd = open("/sys/module/audio/parameters/spk_gate", O_WRONLY | O_CLOEXEC);
++	int err = fd < 0 ? errno : 0;
++	if (fd >= 0) {
++		char value = active ? '1' : '0';
++		ssize_t written = write(fd, &value, 1);
++		if (written != 1)
++			err = written < 0 ? errno : EIO;
++		close(fd);
++	}
++	if (err) {
++		if (!ctx->speaker_gate_error)
++			RSS_WARN("speaker amplifier gate: %s", strerror(err));
++		ctx->speaker_gate_error = true;
++		return;
++	}
++	ctx->speaker_gate_error = false;
++	ctx->speaker_active = active;
++}
++
+ static void ao_apply_rate_change(ao_thread_ctx_t *ctx)
+ {
+ 	int pending_rate = atomic_exchange(&ctx->rate_pending, 0);
+ 	if (pending_rate <= 0)
+ 		return;
+ 
++	ao_set_speaker_gate(ctx, false);
+ 	RSS_HAL_CALL(ctx->ops, ao_deinit, ctx->hal_ctx);
++	ctx->speaker_active = false;
+ 	rss_audio_config_t ao_cfg = {
+ 		.sample_rate = pending_rate,
+ 		.samples_per_frame = pending_rate / 50,
+@@ -1098,16 +1139,18 @@
+ /* Complete a pending ao-drain once the ring is consumed up to the target.
+  * ao_flush_buf blocks until the hardware has played everything queued, so
+  * it must run here, in the thread that owns the AO channel. */
+-static void ao_check_drain(ao_thread_ctx_t *ctx, bool ring_attached, uint64_t read_seq)
++static void ao_check_drain(ao_thread_ctx_t *ctx, rss_ring_t *ring, uint64_t read_seq)
+ {
+ 	if (!atomic_load(&ctx->drain_requested))
+ 		return;
+-	if (ring_attached && read_seq < atomic_load(&ctx->drain_target_seq))
++	if (ring && read_seq < atomic_load(&ctx->drain_target_seq))
+ 		return;
+ 
+ 	int ret = RSS_HAL_CALL(ctx->ops, ao_flush_buf, ctx->hal_ctx);
+ 	if (ret != 0)
+ 		RSS_DEBUG("ao_flush_buf: %d", ret);
++	else if (!ring || read_seq >= atomic_load(&rss_ring_get_header(ring)->write_seq))
++		ao_set_speaker_gate(ctx, false);
+ 
+ 	pthread_mutex_lock(&ctx->drain_mtx);
+ 	if (atomic_exchange(&ctx->drain_requested, 0))
+@@ -1122,6 +1165,8 @@
+ 	rss_ring_t *ring = NULL;
+ 	uint8_t *buf = NULL;
+ 
++	ctx->speaker_on_demand = ao_has_speaker_gate();
++	ctx->speaker_active = false;
+ 	RSS_DEBUG("ao playback thread started");
+ 
+ 	while (rss_running(ctx->running) && !atomic_load(&ctx->stop)) {
+@@ -1134,7 +1179,7 @@
+ 				RSS_HAL_CALL(ctx->ops, ao_clear_buf, ctx->hal_ctx);
+ 				RSS_DEBUG("ao: flushed hardware buffer");
+ 			}
+-			ao_check_drain(ctx, false, 0);
++			ao_check_drain(ctx, NULL, 0);
+ 			ring = rss_ring_open("speaker");
+ 			if (ring) {
+ 				rss_ring_check_version(ring, "speaker");
+@@ -1172,7 +1217,7 @@
+ 				RSS_DEBUG("ao: flush requested, dropping ring");
+ 				break;
+ 			}
+-			ao_check_drain(ctx, true, read_seq);
++			ao_check_drain(ctx, ring, read_seq);
+ 
+ 			uint32_t length = 0;
+ 			rss_ring_slot_t meta;
+@@ -1191,6 +1236,8 @@
+ 					/* ~500ms idle (10 × 50ms) — close and wait for fresh ring
+ 					 */
+ 					if (idle_count >= 10) {
++						if (ctx->speaker_active)
++							RSS_HAL_CALL(ctx->ops, ao_flush_buf, ctx->hal_ctx);
+ 						RSS_DEBUG("speaker idle, closing ring");
+ 						break;
+ 					}
+@@ -1207,11 +1254,13 @@
+ 			}
+ 			idle_count = 0;
+ 
++			ao_set_speaker_gate(ctx, true);
+ 			RSS_HAL_CALL(ctx->ops, ao_send_frame, ctx->hal_ctx, (const int16_t *)buf,
+ 				     length, true);
+ 		}
+ 
+ 		/* Cleanup ring before looping back to Phase 1 */
++		ao_set_speaker_gate(ctx, false);
+ 		free(buf);
+ 		buf = NULL;
+ 		rss_ring_release(ring);
+@@ -1224,6 +1273,7 @@
+ 		rss_ring_release(ring);
+ 		rss_ring_close(ring);
+ 	}
++	ao_set_speaker_gate(ctx, false);
+ 	RSS_DEBUG("ao playback thread exiting");
+ 	return NULL;
+ }

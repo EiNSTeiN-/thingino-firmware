@@ -1,0 +1,192 @@
+audio: t31: allow playback to gate the external amplifier
+
+The stock TC25 powers the PB13 amplifier only during playback. The
+T31 codec currently asserts the GPIO as soon as the output route is
+opened and leaves it high until the route closes. Add an opt-in gate
+that keeps the amplifier off on route setup and hands its control to
+the playback owner. Always turn it off at replay close and release.
+
+The codec keeps ownership of the GPIO. If a request or initial output
+configuration fails, leave the pin alone and keep the codec usable.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+--- a/3.10.14/audio/t31/oss2/devices/codecs/jz_t10_codec.c
++++ b/3.10.14/audio/t31/oss2/devices/codecs/jz_t10_codec.c
+@@ -46,6 +46,53 @@
+ module_param(spk_level, int, S_IRUGO);
+ MODULE_PARM_DESC(spk_level, "Speaker active level: -1 disable, 0 low active, 1 high active");
+ 
++static bool spk_on_demand;
++module_param(spk_on_demand, bool, S_IRUGO);
++MODULE_PARM_DESC(spk_on_demand, "Leave the speaker amplifier muted until requested");
++
++static DEFINE_MUTEX(spk_gate_lock);
++static bool spk_gpio_ready;
++static bool spk_replay_ready;
++static bool spk_gate;
++
++static void codec_write_spk_gate(bool enable)
++{
++	gpio_set_value_cansleep(spk_gpio, enable ? spk_level : !spk_level);
++	spk_gate = enable;
++}
++
++static int codec_spk_gate_set(const char *value, const struct kernel_param *kp)
++{
++	struct kernel_param parsed = *kp;
++	bool enable;
++	int ret;
++
++	if (!spk_on_demand)
++		return -EOPNOTSUPP;
++
++	parsed.arg = &enable;
++	ret = param_set_bool(value, &parsed);
++	if (ret)
++		return ret;
++
++	mutex_lock(&spk_gate_lock);
++	if (!spk_gpio_ready)
++		ret = -ENODEV;
++	else if (enable && !spk_replay_ready)
++		ret = -EPIPE;
++	else
++		codec_write_spk_gate(enable);
++	mutex_unlock(&spk_gate_lock);
++	return ret;
++}
++
++static const struct kernel_param_ops spk_gate_ops = {
++	.set = codec_spk_gate_set,
++	.get = param_get_bool,
++};
++module_param_cb(spk_gate, &spk_gate_ops, &spk_gate, S_IRUGO | S_IWUSR);
++MODULE_PARM_DESC(spk_gate, "Enable the external speaker amplifier in on-demand mode");
++
+ static int mic_gain = 1;
+ module_param(mic_gain, int, S_IRUGO);
+ MODULE_PARM_DESC(mic_gain, "Whether enable the hw gain of mic: 0 disable, !0 enable");
+@@ -484,7 +531,7 @@
+ 	codec_reg_set(TS_CODEC_CCR_21, 0, 6, 0x1);
+ 	msleep(10);
+ 
+-	if (codec_platform_data->gpio_spk_en.gpio > 0) {
++	if (!spk_on_demand && codec_platform_data->gpio_spk_en.gpio > 0) {
+ 		val = gpio_get_value(codec_platform_data->gpio_spk_en.gpio);
+ 		gpio_direction_output(codec_platform_data->gpio_spk_en.gpio, codec_platform_data->gpio_spk_en.active_level);
+ 		val = gpio_get_value(codec_platform_data->gpio_spk_en.gpio);
+@@ -529,7 +576,7 @@
+ 	/* set replay volume */
+ 	codec_reg_set(TS_CODEC_CHCR_27, 0, 4, 0x18);
+ 
+-	if (codec_platform_data->gpio_spk_en.gpio > 0) {
++	if (!spk_on_demand && codec_platform_data->gpio_spk_en.gpio > 0) {
+ 		val = gpio_get_value(codec_platform_data->gpio_spk_en.gpio);
+ 		gpio_direction_output(codec_platform_data->gpio_spk_en.gpio, codec_platform_data->gpio_spk_en.active_level);
+ 		val = gpio_get_value(codec_platform_data->gpio_spk_en.gpio);
+@@ -577,7 +624,7 @@
+ 	/* set replay volume */
+ 	codec_reg_set(TS_CODEC_CHCR_27, 0, 4, 0x18);
+ 
+-	if (codec_platform_data->gpio_spk_en.gpio > 0) {
++	if (!spk_on_demand && codec_platform_data->gpio_spk_en.gpio > 0) {
+ 		val = gpio_get_value(codec_platform_data->gpio_spk_en.gpio);
+ 		gpio_direction_output(codec_platform_data->gpio_spk_en.gpio, codec_platform_data->gpio_spk_en.active_level);
+ 		val = gpio_get_value(codec_platform_data->gpio_spk_en.gpio);
+@@ -597,6 +644,11 @@
+ 	switch (device) {
+ 	case SND_DEVICE_SPEAKER:
+ 		ret = codec_set_speaker();
++		if (!ret && spk_on_demand) {
++			mutex_lock(&spk_gate_lock);
++			spk_replay_ready = true;
++			mutex_unlock(&spk_gate_lock);
++		}
+ 		/*dump_codec_regs();*/
+ 		printk("%s: set device: speaker...\n", __func__);
+ 		break;
+@@ -670,9 +722,16 @@
+ #if (!defined(CONFIG_SOC_T31) && !defined(CONFIG_SOC_C100))
+ 		codec_reg_set(TS_CODEC_CAR_25, 0, 3, 0x0);
+ #endif
+-		if (codec_platform_data->gpio_spk_en.gpio > 0)
++		if (spk_on_demand) {
++			mutex_lock(&spk_gate_lock);
++			spk_replay_ready = false;
++			if (spk_gpio_ready)
++				codec_write_spk_gate(false);
++			mutex_unlock(&spk_gate_lock);
++		} else if (codec_platform_data->gpio_spk_en.gpio > 0) {
+ 			gpio_direction_output(codec_platform_data->gpio_spk_en.gpio,
+ 					      !codec_platform_data->gpio_spk_en.active_level);
++		}
+ #if (defined(CONFIG_SOC_T31) || defined(CONFIG_SOC_C100))
+ 		codec_reg_set(TS_CODEC_CHR_28, 0, 4, 0);
+ 		msleep(10);
+@@ -939,6 +998,8 @@
+ 
+ static int jz_codec_register(struct platform_device *pdev)
+ {
++	int ret;
++
+ 	if(codec_ope)
+ 		return 0;
+ 
+@@ -970,24 +1031,22 @@
+ 	codec_platform_data->gpio_spk_en.gpio = spk_gpio;
+ 	codec_platform_data->gpio_spk_en.active_level = spk_level;
+ 
+-	if (codec_platform_data->gpio_spk_en.gpio != -1 ) {
+-		if (gpio_request(codec_platform_data->gpio_spk_en.gpio,"gpio_spk_en") < 0) {
+-			gpio_free(codec_platform_data->gpio_spk_en.gpio);
+-			gpio_request(codec_platform_data->gpio_spk_en.gpio,"gpio_spk_en");
+-			printk(KERN_DEBUG"request spk en gpio %d error!\n", codec_platform_data->gpio_spk_en.gpio);
++	if (spk_gpio >= 0) {
++		ret = gpio_request(spk_gpio, "gpio_spk_en");
++		if (!ret) {
++			/* Capture-only operation also needs the amplifier muted. */
++			ret = gpio_direction_output(spk_gpio, !spk_level);
++			if (ret)
++				gpio_free(spk_gpio);
++		}
++		if (ret) {
++			dev_warn(&pdev->dev, "speaker GPIO %d unavailable: %d\n", spk_gpio, ret);
++			codec_platform_data->gpio_spk_en.gpio = -1;
++		} else if (spk_on_demand) {
++			mutex_lock(&spk_gate_lock);
++			spk_gpio_ready = true;
++			mutex_unlock(&spk_gate_lock);
+ 		}
+-		printk(KERN_DEBUG"request spk en gpio %d ok!\n", codec_platform_data->gpio_spk_en.gpio);
+-		/* Mute the amp right away. gpio_request() alone leaves this pin
+-		 * floating until the first codec_set_speaker()/codec_turn_off()
+-		 * call (replay open/close) ever drives it. A capture-only session
+-		 * (mic-only, no two-way audio) never opens replay, so on boards
+-		 * where the floating enable line couples analog/clock activity
+-		 * from mic capture into the amp, that shows up as a persistent
+-		 * audible whine for as long as capture runs. Driving it to the
+-		 * inactive level here once at probe time is enough - no repeated
+-		 * toggling, which some amp ICs don't tolerate well long-term. */
+-		gpio_direction_output(codec_platform_data->gpio_spk_en.gpio,
+-				      !codec_platform_data->gpio_spk_en.active_level);
+ 	}
+ 
+ 	pdev->dev.platform_data = codec_platform_data;
+@@ -1002,7 +1061,15 @@
+ 	iounmap(codec_ope->iomem);
+ 	release_mem_region(codec_ope->res->start,
+ 			codec_ope->res->end - codec_ope->res->start + 1);
+-	if (codec_platform_data->gpio_spk_en.gpio > 0)
++	if (spk_on_demand) {
++		mutex_lock(&spk_gate_lock);
++		if (spk_gpio_ready)
++			codec_write_spk_gate(false);
++		spk_gpio_ready = false;
++		spk_replay_ready = false;
++		mutex_unlock(&spk_gate_lock);
++	}
++	if (codec_platform_data->gpio_spk_en.gpio >= 0)
+ 		gpio_free(codec_platform_data->gpio_spk_en.gpio);
+ 
+ 	return 0;

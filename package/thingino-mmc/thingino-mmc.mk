@@ -11,7 +11,9 @@ THINGINO_MMC_SITE = $(BR2_EXTERNAL_THINGINO_PATH)/package/thingino-mmc
 ifeq ($(KERNEL_VERSION_7),y)
 THINGINO_MMC_MODULE =
 else ifeq ($(BR2_mips_xburst2)$(if $(filter t32 t33,$(SOC_FAMILY)),y),)
-THINGINO_MMC_MODULE = jzmmc_v12
+# Match the jzmmc kernel fixup. S09mmc still loads filesystem modules and
+# applies any board power GPIOs when the kernel already has the host driver.
+THINGINO_MMC_MODULE = $(if $(filter y,$(BR2_PACKAGE_THINGINO_KOPT_MMC0_BOOT) $(BR2_PACKAGE_THINGINO_KOPT_MMC_BUILTIN)),,jzmmc_v12)
 else
 THINGINO_MMC_MODULE = ingenic_sdhci_sdio
 endif

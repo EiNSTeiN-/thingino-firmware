@@ -1,0 +1,75 @@
+Subject: [PATCH] MIPS: T31: apply the TC25 pad electrical settings
+
+Use the drive strength and pull tables recovered from the stock TC25
+kernel. Configure MMC0 at 12 mA, the SDIO pad group at 8 mA and the
+board-specific pulls without changing muxes or GPIO directions.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/arch/mips/xburst/soc-t31/Kconfig b/arch/mips/xburst/soc-t31/Kconfig
+--- a/arch/mips/xburst/soc-t31/Kconfig
++++ b/arch/mips/xburst/soc-t31/Kconfig
+@@ -32,6 +32,13 @@
+ 	  Use active-low card detect on PB29, the TC25 voltage window
+ 	  and the 24 MHz clock limit for MMC0.
+ 
++config T31_TC25_PAD_CONFIG
++	bool "Use the TC25 GPIO drive strength and pulls"
++	depends on BOARD_SWAN
++	help
++	  Apply the TC25 electrical settings for the MMC0 and SDIO pad
++	  groups and the board's GPIO pull table.
++
+ if CHIP_T31
+ source "arch/mips/xburst/soc-t31/chip-t31/Kconfig"
+ endif
+diff --git a/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c b/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c
+--- a/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c
++++ b/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c
+@@ -14,19 +14,37 @@
+ } gpio_drive_strength_table_t;
+ 
+ static gpio_pull_table_t soc_gpio_pull_table[] = {
+-// Don't force the pull state of the GPIO since we may not be using it for the TF cd pin
+-//	{ GPIO_PB(27), GPIO_PULL_UP }, //TF cd
++#ifdef CONFIG_T31_TC25_PAD_CONFIG
++	{ GPIO_PB(27), GPIO_PULL_UP },
++	{ GPIO_PB(30), GPIO_PULL_DOWN },
++	{ GPIO_PA(11), GPIO_PULL_UP },
++	{ GPIO_PA(7), GPIO_PULL_UP },
++	{ GPIO_PB(24), GPIO_PULL_UP },
++	{ GPIO_PB(19), GPIO_PULL_UP },
++#endif
+ };
+ 
++#ifdef CONFIG_T31_TC25_PAD_CONFIG
++#define MSC0_DRIVE_STRENGTH DS_12_MA
++#else
++#define MSC0_DRIVE_STRENGTH DS_8_MA
++#endif
++
+ static gpio_drive_strength_table_t soc_gpio_drive_strength_table[] = {
+ 	/* TF Card */
+-	{ GPIO_PB(0), DS_8_MA }, //MSC0_D0
+-	{ GPIO_PB(1), DS_8_MA }, //MSC0_D1
+-	{ GPIO_PB(2), DS_8_MA }, //MSC0_D2
+-	{ GPIO_PB(3), DS_8_MA }, //MSC0_D3
+-	{ GPIO_PB(4), DS_8_MA }, //MSC0_CLK
+-	{ GPIO_PB(5), DS_8_MA }, //MSC0_CMD
+-
++	{ GPIO_PB(0), MSC0_DRIVE_STRENGTH }, //MSC0_D0
++	{ GPIO_PB(1), MSC0_DRIVE_STRENGTH }, //MSC0_D1
++	{ GPIO_PB(2), MSC0_DRIVE_STRENGTH }, //MSC0_D2
++	{ GPIO_PB(3), MSC0_DRIVE_STRENGTH }, //MSC0_D3
++	{ GPIO_PB(4), MSC0_DRIVE_STRENGTH }, //MSC0_CLK
++	{ GPIO_PB(5), MSC0_DRIVE_STRENGTH }, //MSC0_CMD
++#ifdef CONFIG_T31_TC25_PAD_CONFIG
++	/* MSC1 SDIO pads */
++	{ GPIO_PA(8), DS_8_MA },
++	{ GPIO_PA(9), DS_8_MA },
++	{ GPIO_PA(16), DS_8_MA },
++	{ GPIO_PA(17), DS_8_MA },
++#endif
+ };
+ 
+ int gpio_drive_strength_init(void)

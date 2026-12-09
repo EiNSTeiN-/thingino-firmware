@@ -175,12 +175,14 @@ define THINGINO_RAPTOR_INSTALL_STREAM_CHOICES
 	} > $(TARGET_DIR)/var/www/a/stream-choices.js
 endef
 
-ifeq ($(BR2_PACKAGE_THINGINO_RAPTOR_IMAGE_FLIP_180),y)
-define THINGINO_RAPTOR_INSTALL_IMAGE_ORIENTATION
-	sed -E -i '/^\[image\]$$/,/^[[:space:]]*(#[[:space:]]*)?\[/s/^[#[:space:]]*(hflip|vflip)[[:space:]]*=.*/\1 = 1/' \
-		$(TARGET_DIR)/etc/raptor.conf
+define THINGINO_RAPTOR_INSTALL_CONFIG
+	$(INSTALL) -D -m 0644 $(@D)/config/raptor.conf $(TARGET_DIR)/etc/raptor.conf
+	# Raptor reads repeated sections and uses the last value for each key.
+	defaults="$(BR2_EXTERNAL_THINGINO_PATH)/$(CAMERA_SUBDIR)/$(CAMERA)/raptor.defaults.conf"; \
+	if [ -f "$$defaults" ]; then \
+		{ printf '\n'; cat "$$defaults"; } >> $(TARGET_DIR)/etc/raptor.conf; \
+	fi
 endef
-endif
 
 define THINGINO_RAPTOR_INSTALL_TARGET_CMDS
 	# Install the thingino-agent backend adapter at the fixed path, overwriting
@@ -195,10 +197,7 @@ define THINGINO_RAPTOR_INSTALL_TARGET_CMDS
 				$(TARGET_DIR)/usr/bin/$(t); \
 		fi$(sep))
 
-	# Config — use the canonical config from the raptor repo
-	$(INSTALL) -D -m 0644 $(@D)/config/raptor.conf \
-		$(TARGET_DIR)/etc/raptor.conf
-	$(THINGINO_RAPTOR_INSTALL_IMAGE_ORIENTATION)
+	$(THINGINO_RAPTOR_INSTALL_CONFIG)
 
 	# Web pages (editable on device)
 	$(INSTALL) -D -m 0644 $(@D)/rhd/index.html \

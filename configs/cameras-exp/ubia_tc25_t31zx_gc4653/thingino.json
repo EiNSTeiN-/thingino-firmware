@@ -8,6 +8,10 @@
     },
     "ir850": 38,
     "mmc_cd": 61,
+    "speaker": {
+      "pin": 45,
+      "active_low": false
+    },
     "usb_en": 57
   }
 }

@@ -1,0 +1,84 @@
+Subject: [PATCH] mmc: jzmmc: return ENODEV for an absent manual host
+
+Wi-Fi drivers request card detect on a host with MANUAL removal.
+Return an error if the selected host was never registered or uses
+a different removal policy.
+
+diff --git a/drivers/mmc/host/jzmmc_v12.c b/drivers/mmc/host/jzmmc_v12.c
+--- a/drivers/mmc/host/jzmmc_v12.c
++++ b/drivers/mmc/host/jzmmc_v12.c
+@@ -1171,31 +1171,29 @@
+ 	enable_irq(gpio_to_irq(host->pdata->gpio->cd.num));
+ }
+ 
+-/**
+- *	jzmmc_manual_detect - insert or remove card manually
+- *	@index: host->index, namely the index of the controller.
+- *	@on: 1 means insert card, 0 means remove card.
+- *
+- *	This functions will be called by manually card-detect driver such as
+- *	wifi. To enable this mode you can set value pdata.removal = MANUAL.
+- */
+-int jzmmc_manual_detect(int index, int on)
++static struct jzmmc_host *jzmmc_find_manual_host(int index)
+ {
+ 	struct jzmmc_host *host;
+-	struct list_head *pos;
+ 
+-	list_for_each(pos, &manual_list) {
+-		host = list_entry(pos, struct jzmmc_host, list);
++	list_for_each_entry(host, &manual_list, list) {
+ 		if (host->index == index)
+-			break;
+-		else
+-			host = NULL;
++			return host;
+ 	}
+ 
+-	if (!host) {
+-		dev_err(host->dev, "no manual card detect\n");
+-		return -1;
+-	}
++	return NULL;
++}
++
++/**
++ * jzmmc_manual_detect - insert or remove a card on a manual-detect host
++ * @index: controller index
++ * @on: 1 to insert a card, 0 to remove it
++ */
++int jzmmc_manual_detect(int index, int on)
++{
++	struct jzmmc_host *host = jzmmc_find_manual_host(index);
++
++	if (!host)
++		return -ENODEV;
+ 
+ 	if (on) {
+ 		dev_vdbg(host->dev, "card insert manually\n");
+@@ -1225,22 +1223,11 @@
+  */
+ int jzmmc_clk_ctrl(int index, int on)
+ {
+-	struct jzmmc_host *host;
+-	struct list_head *pos;
+-
+ #ifdef CLK_CTRL
+-	list_for_each(pos, &manual_list) {
+-		host = list_entry(pos, struct jzmmc_host, list);
+-		if (host->index == index)
+-			break;
+-		else
+-			host = NULL;
+-	}
++	struct jzmmc_host *host = jzmmc_find_manual_host(index);
+ 
+-	if (!host) {
+-		dev_err(host->dev, "no manual card detect\n");
+-		return -1;
+-	}
++	if (!host)
++		return -ENODEV;
+ 	jzmmc_clk_autoctrl(host, on);
+ #endif
+ 	return 0;

@@ -34,12 +34,18 @@ wireguard_load_config() {
 		echo -c 160 -e "Config file $CONFIG_JSON not found" >&2
 		return 1
 	fi
-	for key in enabled address allowed dns endpoint keepalive mtu peerpsk peerpub port privkey watchdog watchdog_interval watchdog_stale; do
+	wireguard_enabled=$(wireguard_json_get enabled)
+	wireguard_enabled=${wireguard_enabled:-false}
+	if [ "${1:-}" = "start" ] && [ "$wireguard_enabled" != "true" ]; then
+		echo -c 160 -e "WireGuard disabled" >&2
+		return 1
+	fi
+
+	for key in address allowed dns endpoint keepalive mtu peerpsk peerpub port privkey watchdog watchdog_interval watchdog_stale; do
 		value=$(wireguard_json_get "$key")
 		var="wireguard_$key"
 		eval "$var=\$value"
 	done
-	wireguard_enabled=${wireguard_enabled:-false}
 	wireguard_watchdog=${wireguard_watchdog:-true}
 	wireguard_watchdog_interval=${wireguard_watchdog_interval:-2}
 	wireguard_watchdog_stale=${wireguard_watchdog_stale:-}
@@ -99,13 +105,8 @@ start() {
 	# "force" is for testing, to start WireGuard on demand without having it enabled at boot
 	# "start" is for the normal boot process
 
-	wireguard_load_config || exit 1
+	wireguard_load_config "${1:-start}" || exit 1
 	wireguard_validate_config || exit 1
-
-	if [ "true" != "$wireguard_enabled" ] && [ "force" != "$1" ]; then
-		echo -c 160 -e "WireGuard disabled" >&2
-		exit 1
-	fi
 
 	wireguard_watchdog_loop_start || exit 1
 

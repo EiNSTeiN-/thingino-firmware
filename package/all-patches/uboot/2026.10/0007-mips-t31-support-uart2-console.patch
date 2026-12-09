@@ -1,0 +1,191 @@
+Subject: [PATCH] mips: t31: support a console on UART2
+
+The UbiA TC25 exposes UART2 as its firmware console. Select it from
+TPL onward and mux PC13/PC14 to function 2, matching the T31 Linux
+UART2_PORTC definition. ISVP boards default to UART1.
+
+diff --git a/arch/mips/mach-xburst/t31/Kconfig b/arch/mips/mach-xburst/t31/Kconfig
+--- a/arch/mips/mach-xburst/t31/Kconfig
++++ b/arch/mips/mach-xburst/t31/Kconfig
+@@ -18,6 +18,12 @@
+ 	  build can be booted without touching the NOR flash. For
+ 	  development only; the production image uses the SFC-NOR SPL.
+ 
++config T31_CONSOLE_UART2
++	bool "T31 console on UART2 (PC13/PC14)"
++	help
++	  Select UART2 on PC13/PC14 for TPL, SPL and U-Boot proper.
++	  Enable this on boards that expose UART2 as the boot console.
++
+ config SYS_SOC
+ 	default "t31"
+ 
+diff --git a/arch/mips/mach-xburst/include/mach/t31.h b/arch/mips/mach-xburst/include/mach/t31.h
+--- a/arch/mips/mach-xburst/include/mach/t31.h
++++ b/arch/mips/mach-xburst/include/mach/t31.h
+@@ -40,8 +40,12 @@
+ #define UART_BASE	UART0_BASE
+ #define UART_STEP	0x1000
+ 
+-/* Console UART index (UART1 -> ttyS1, the T31 default) */
++/* Console UART index used before the device model is available. */
++#ifdef CONFIG_T31_CONSOLE_UART2
++#define T31_CONSOLE_UART	2
++#else
+ #define T31_CONSOLE_UART	1
++#endif
+ 
+ /* CPM (Clock, Reset, Power Controller) register offsets */
+ #define CPM_CPCCR	0x00
+diff --git a/arch/mips/mach-xburst/t31/serial.c b/arch/mips/mach-xburst/t31/serial.c
+--- a/arch/mips/mach-xburst/t31/serial.c
++++ b/arch/mips/mach-xburst/t31/serial.c
+@@ -1,6 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ /*
+- * Minimal Ingenic T31 SPL UART (UART1 console)
++ * Minimal Ingenic T31 early serial console
+  *
+  * Faithful transliteration of the vendor jz_serial driver: the
+  * Ingenic UART must be taken out of SIR/IrDA mode (ISR register) and
+@@ -37,55 +37,61 @@
+ #define SIRCR_TSIRE	BIT(0)	/* 1: TX in IrDA mode */
+ #define SIRCR_RSIRE	BIT(1)	/* 1: RX in IrDA mode */
+ 
+-#define T31_UART1_CLK	24000000	/* EXTAL feeds the baud generator */
+-#define T31_UART1_BAUD	115200
++#define T31_UART_CLK	24000000	/* EXTAL feeds the baud generator */
++#define T31_UART_BAUD	115200
++#define T31_UART_BASE	(UART_BASE + T31_CONSOLE_UART * UART_STEP)
+ 
+ static void u_wb(u8 v, unsigned int off)
+ {
+-	writeb(v, (void __iomem *)(UART1_BASE + off));
++	writeb(v, (void __iomem *)(T31_UART_BASE + off));
+ }
+ 
+ static u8 u_rb(unsigned int off)
+ {
+-	return readb((void __iomem *)(UART1_BASE + off));
++	return readb((void __iomem *)(T31_UART_BASE + off));
+ }
+ 
+ /*
+- * Mux UART1 (PB23 TX, PB24 RX) to device function 0. The T31 GPIO
+- * port stride is 0x1000 (CONFIG_SYS_UART_CONTROLLER_STEP), so port B
+- * is at GPIO_BASE + 0x1000. This is the vendor gpio_set_func()
+- * sequence for FUNC_0: clear INT, MASK, PAT1, PAT0 (device mode,
+- * function 0) and disable pulls. Without this the SPL runs but the
+- * UART pads are not routed - silent on real silicon, masked by QEMU
+- * (no pad/pinmux model).
++ * Route UART1 on PB23/PB24 to function 0 or UART2 on PC13/PC14 to
++ * function 2. The T31 GPIO port stride is 0x1000. Clear INT and MASK
++ * to select device mode and program PAT1/PAT0 before using the UART.
+  */
+-#define GPIO_PORTB_BASE	0xb0011000	/* 0xb0010000 + port B (1) * 0x1000 */
++#ifdef CONFIG_T31_CONSOLE_UART2
++#define T31_UART_GPIO_BASE	(GPIO_BASE + 0x2000)
++#define T31_UART_PINS		(0x3u << 13)
++#else
++#define T31_UART_GPIO_BASE	(GPIO_BASE + 0x1000)
++#define T31_UART_PINS		(0x3u << 23)
++#endif
++
+ #define G_PXINTC	0x18
+ #define G_PXMSKC	0x28
++#define G_PXPAT1S	0x34
+ #define G_PXPAT1C	0x38
+ #define G_PXPAT0C	0x48
+ #define G_PXPUENC	0x118
+ #define G_PXPDENC	0x128
+-#define UART1_PINS	(0x3u << 23)	/* PB23 + PB24 */
++static void t31_console_pinmux(void)
++{
++	void __iomem *port = (void __iomem *)T31_UART_GPIO_BASE;
+ 
+-static void t31_uart1_pinmux(void)
+-{
+-	void __iomem *b = (void __iomem *)GPIO_PORTB_BASE;
+-
+-	writel(UART1_PINS, b + G_PXINTC);
+-	writel(UART1_PINS, b + G_PXMSKC);
+-	writel(UART1_PINS, b + G_PXPAT1C);
+-	writel(UART1_PINS, b + G_PXPAT0C);
+-	writel(UART1_PINS, b + G_PXPUENC);
+-	writel(UART1_PINS, b + G_PXPDENC);
++	writel(T31_UART_PINS, port + G_PXINTC);
++	writel(T31_UART_PINS, port + G_PXMSKC);
++	if (IS_ENABLED(CONFIG_T31_CONSOLE_UART2))
++		writel(T31_UART_PINS, port + G_PXPAT1S);
++	else
++		writel(T31_UART_PINS, port + G_PXPAT1C);
++	writel(T31_UART_PINS, port + G_PXPAT0C);
++	writel(T31_UART_PINS, port + G_PXPUENC);
++	writel(T31_UART_PINS, port + G_PXPDENC);
+ }
+ 
+ void t31_spl_serial_init(void)
+ {
+-	unsigned int div = T31_UART1_CLK / 16 / T31_UART1_BAUD;
++	unsigned int div = T31_UART_CLK / 16 / T31_UART_BAUD;
+ 	u8 lcr;
+ 
+-	t31_uart1_pinmux();
++	t31_console_pinmux();
+ 
+ 	u_wb(0, U_IER_DLH);				/* disable interrupts */
+ 	u_wb((u8)~FCR_UUE, U_FCR);			/* disable UART unit */
+diff --git a/arch/mips/dts/t31-isvp.dtsi b/arch/mips/dts/t31-isvp.dtsi
+--- a/arch/mips/dts/t31-isvp.dtsi
++++ b/arch/mips/dts/t31-isvp.dtsi
+@@ -17,11 +17,19 @@
+ 	model = "Ingenic ISVP-T31 (SFC NOR)";
+ 
+ 	aliases {
++#ifdef CONFIG_T31_CONSOLE_UART2
++		serial2 = &uart2;
++#else
+ 		serial1 = &uart1;
++#endif
+ 	};
+ 
+ 	chosen {
++#ifdef CONFIG_T31_CONSOLE_UART2
++		stdout-path = "serial2:115200n8";
++#else
+ 		stdout-path = "serial1:115200n8";
++#endif
+ 	};
+ 
+ 	memory@0 {
+@@ -31,9 +39,15 @@
+ 	};
+ };
+ 
++#ifdef CONFIG_T31_CONSOLE_UART2
++&uart2 {
++	status = "okay";
++};
++#else
+ &uart1 {
+ 	status = "okay";
+ };
++#endif
+ 
+ &sfc {
+ 	status = "okay";
+diff --git a/arch/mips/dts/t31-isvp-uboot-common.dtsi b/arch/mips/dts/t31-isvp-uboot-common.dtsi
+--- a/arch/mips/dts/t31-isvp-uboot-common.dtsi
++++ b/arch/mips/dts/t31-isvp-uboot-common.dtsi
+@@ -149,7 +149,11 @@
+ &gpb { bootph-pre-ram; bootph-some-ram; };
+ &gpc { bootph-pre-ram; bootph-some-ram; };
+ &gpd { bootph-pre-ram; bootph-some-ram; };
++#ifdef CONFIG_T31_CONSOLE_UART2
++&uart2 { bootph-pre-ram; bootph-some-ram; };
++#else
+ &uart1 { bootph-pre-ram; bootph-some-ram; };
++#endif
+ 
+ #if defined(CONFIG_SPL_MMC)
+ /*

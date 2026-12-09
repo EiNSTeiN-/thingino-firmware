@@ -1,0 +1,50 @@
+Subject: [PATCH] MIPS: T31: allow UART1 on PA6 and PA7
+
+The TC25 stock kernel selects PA6/PA7 for the UART1 companion link.
+Keep the usual PB23/PB24 routing for other boards.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/arch/mips/xburst/soc-t31/Kconfig b/arch/mips/xburst/soc-t31/Kconfig
+--- a/arch/mips/xburst/soc-t31/Kconfig
++++ b/arch/mips/xburst/soc-t31/Kconfig
+@@ -12,6 +12,12 @@
+ 
+ endchoice
+ 
++config T31_UART1_PORTA
++	bool "Use PA6/PA7 for T31 UART1"
++	depends on SOC_T31 && SERIAL_JZ47XX_UART1
++	help
++	  Select UART1 on PA6 and PA7 for boards wired to that pin group.
++
+ config T31_UART2_PORTA
+ 	bool "Use PA10/PA11 for T31 UART2"
+ 	depends on SOC_T31 && SERIAL_JZ47XX_UART2
+diff --git a/arch/mips/xburst/soc-t31/include/mach/platform.h b/arch/mips/xburst/soc-t31/include/mach/platform.h
+--- a/arch/mips/xburst/soc-t31/include/mach/platform.h
++++ b/arch/mips/xburst/soc-t31/include/mach/platform.h
+@@ -14,6 +14,8 @@
+ /*******************************************************************************************************************/
+ #define UART0_PORTB							\
+ 	{ .name = "uart0", .port = GPIO_PORT_B, .func = GPIO_FUNC_0, .pins = 0xF << 19, }
++#define UART1_PORTA							\
++	{ .name = "uart1", .port = GPIO_PORT_A, .func = GPIO_FUNC_2, .pins = 0x3 << 6, }
+ #define UART1_PORTB							\
+ 	{ .name = "uart1", .port = GPIO_PORT_B, .func = GPIO_FUNC_0, .pins = 0x3 << 23, }
+ #define UART2_PORTA							\
+diff --git a/arch/mips/xburst/soc-t31/common/platform.c b/arch/mips/xburst/soc-t31/common/platform.c
+--- a/arch/mips/xburst/soc-t31/common/platform.c
++++ b/arch/mips/xburst/soc-t31/common/platform.c
+@@ -64,7 +64,11 @@
+ 	UART0_PORTB,
+ #endif
+ #ifdef CONFIG_SERIAL_JZ47XX_UART1
++#ifdef CONFIG_T31_UART1_PORTA
++	UART1_PORTA,
++#else
+ 	UART1_PORTB,
++#endif
+ #endif
+ #ifdef CONFIG_SERIAL_JZ47XX_UART2
+ #ifdef CONFIG_T31_UART2_PORTA

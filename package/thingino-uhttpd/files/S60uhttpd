@@ -52,6 +52,47 @@ build_uhttpd_args() {
 	echo "$args"
 }
 
+is_uhttpd() {
+	local pid="$1" name
+	case "$pid" in
+		'' | *[!0-9]*) return 1 ;;
+	esac
+	[ "$pid" -gt 1 ] && { read -r name <"/proc/$pid/comm"; } 2>/dev/null && [ "$name" = "$DAEMON" ]
+}
+
+start_uhttpd() {
+	local args="$1" http="$2" https="$3"
+	local previous pid
+	previous="$(pidof "$DAEMON")"
+
+	# uhttpd forks only after binding listeners and initializing TLS.
+	if ! timeout -k 2 45 "/usr/bin/$DAEMON" $args >/dev/null 9>&-; then
+		return 1
+	fi
+
+	for pid in $(pidof "$DAEMON"); do
+		case " $previous " in
+			*" $pid "*) continue ;;
+		esac
+		if netstat -lnt | awk -v http="$http" -v https="$https" '
+			function matches(address, listener) {
+				return address == listener || (listener ~ /^[0-9]+$/ && address ~ (":" listener "$"))
+			}
+			$6 == "LISTEN" {
+				if (matches($4, http)) plain = 1
+				if (matches($4, https)) secure = 1
+			}
+			END { exit !(plain && (https == "" || secure)) }
+		' && printf '%s\n' "$pid" >"$PIDFILE"; then
+			return 0
+		fi
+		kill -KILL "$pid" 2>/dev/null
+		rm -f "$PIDFILE"
+		sleep 1
+	done
+	return 1
+}
+
 start() {
 	local display_hostname
 
@@ -70,7 +111,7 @@ start() {
 	# Check if already running - verify PID file contains a valid running process
 	if [ -f $PIDFILE ]; then
 		local pid=$(cat $PIDFILE)
-		if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+		if is_uhttpd "$pid"; then
 			echo "uhttpd already running (PID: $pid)"
 			return 0
 		else
@@ -115,26 +156,13 @@ start() {
 		fi
 
 		echo "Starting uhttpd with args: $DAEMON_ARGS_HTTP"
-		/usr/bin/$DAEMON $DAEMON_ARGS_HTTP 2>&1 &
-		local uhttpd_pid=$!
-		echo $uhttpd_pid >$PIDFILE
-
-		sleep 3
-
-		if pgrep -x uhttpd >/dev/null 2>&1; then
-			if netstat -ln | grep -q "172.16.0.1:80.*LISTEN"; then
-				echo "uhttpd started successfully (Portal mode)"
-				echo "Portal: http://172.16.0.1/"
-				return 0
-			else
-				echo "uhttpd running but not listening on 172.16.0.1:80"
-				netstat -ln | grep ":80"
-				return 1
-			fi
-		else
-			echo "uhttpd process not running"
-			return 1
+		if start_uhttpd "$DAEMON_ARGS_HTTP" "$UHTTPD_PORTAL_HTTP_LISTEN" ""; then
+			echo "uhttpd started successfully (Portal mode)"
+			echo "Portal: http://172.16.0.1/"
+			return 0
 		fi
+		echo "uhttpd failed to start on $UHTTPD_PORTAL_HTTP_LISTEN"
+		return 1
 	else
 		echo -c 15 "Starting uhttpd"
 	fi
@@ -145,24 +173,14 @@ start() {
 
 		DAEMON_ARGS_SSL="$(build_uhttpd_args "$UHTTPD_DOCROOT" "$UHTTPD_HTTP_LISTEN" "$UHTTPD_HTTPS_LISTEN" "$UHTTPD_ERROR_HANDLER")"
 
-		# Start uhttpd with SSL
 		echo "/usr/bin/$DAEMON $DAEMON_ARGS_SSL" >&2
-		/usr/bin/$DAEMON $DAEMON_ARGS_SSL >/dev/null 2>&1 &
-		local uhttpd_pid=$!
-		echo $uhttpd_pid >$PIDFILE
-
-		# Wait and verify both ports are running
-		sleep 3
-
-		if pgrep -x uhttpd >/dev/null 2>&1 && netstat -ln | grep -q ":443.*LISTEN" && netstat -ln | grep -q ":80.*LISTEN"; then
+		if start_uhttpd "$DAEMON_ARGS_SSL" "${UHTTPD_HTTP_LISTEN##*:}" "${UHTTPD_HTTPS_LISTEN##*:}"; then
 			echo "uhttpd started successfully with SSL support"
 			echo "HTTPS: https://$display_hostname:443/"
 			echo "HTTP:  http://$display_hostname:80/ (redirects to HTTPS)"
 			return 0
-		else
-			kill "$uhttpd_pid" 2>/dev/null
-			echo "SSL startup failed, falling back to HTTP-only..."
 		fi
+		echo "SSL startup failed, falling back to HTTP-only..."
 	else
 		echo "SSL certificates not available, starting HTTP-only..."
 	fi
@@ -170,22 +188,13 @@ start() {
 	# Fallback: HTTP-only mode
 	DAEMON_ARGS_HTTP="$(build_uhttpd_args "$UHTTPD_DOCROOT" "$UHTTPD_HTTP_LISTEN" "" "$UHTTPD_ERROR_HANDLER")"
 
-	/usr/bin/$DAEMON $DAEMON_ARGS_HTTP >/dev/null 2>&1 &
-	local uhttpd_pid=$!
-	echo $uhttpd_pid >$PIDFILE
-
-	# Wait and verify it's running
-	sleep 2
-
-	if pgrep -x uhttpd >/dev/null 2>&1 && netstat -ln | grep -q ":80.*LISTEN"; then
+	if start_uhttpd "$DAEMON_ARGS_HTTP" "${UHTTPD_HTTP_LISTEN##*:}" ""; then
 		echo "uhttpd started successfully (HTTP only)"
 		echo "HTTP:  http://$display_hostname:80/"
 		return 0
-	else
-		echo "FAIL"
-		rm -f $PIDFILE
-		return 1
 	fi
+	echo "FAIL"
+	return 1
 }
 
 stop() {
@@ -193,7 +202,7 @@ stop() {
 
 	if [ -f $PIDFILE ]; then
 		local pid=$(cat $PIDFILE)
-		[ -n "$pid" ] && kill "$pid" 2>/dev/null
+		is_uhttpd "$pid" && kill "$pid" 2>/dev/null
 		rm -f $PIDFILE
 	fi
 	pkill -x uhttpd 2>/dev/null
@@ -219,6 +228,11 @@ restart() {
 	stop
 	start
 }
+
+if command -v flock >/dev/null 2>&1; then
+	exec 9>"$PIDFILE.lock" || exit 1
+	flock -x 9 || exit 1
+fi
 
 case "$1" in
 	start)

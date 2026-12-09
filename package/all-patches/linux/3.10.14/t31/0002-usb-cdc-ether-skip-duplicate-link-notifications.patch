@@ -1,0 +1,25 @@
+From: Zhang Xiangqian <zhangxiangqian@kylinos.cn>
+Subject: [PATCH] net: usb: cdc_ether: skip duplicate link notifications
+
+Queue link work only when the reported carrier differs from the current
+state. Some CDC Ethernet devices repeat identical notifications. Each
+duplicate can requeue the usbnet work item and emit a dropped-event
+warning while the previous work is still pending.
+
+Upstream: https://github.com/torvalds/linux/commit/2d5c9dd2cde33150f9dbb8ee091eff05eb6c7df3
+Signed-off-by: zhangxiangqian <zhangxiangqian@kylinos.cn>
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+---
+diff --git a/drivers/net/usb/cdc_ether.c b/drivers/net/usb/cdc_ether.c
+--- a/drivers/net/usb/cdc_ether.c
++++ b/drivers/net/usb/cdc_ether.c
+@@ -406,7 +406,8 @@ void usbnet_cdc_status(struct usbnet *dev, struct urb *urb)
+ 	case USB_CDC_NOTIFY_NETWORK_CONNECTION:
+ 		netif_dbg(dev, timer, dev->net, "CDC: carrier %s\n",
+ 			  event->wValue ? "on" : "off");
+-		usbnet_link_change(dev, !!event->wValue, 0);
++		if (netif_carrier_ok(dev->net) != !!event->wValue)
++			usbnet_link_change(dev, !!event->wValue, 0);
+ 		break;
+ 	case USB_CDC_NOTIFY_SPEED_CHANGE:	/* tx/rx rates */
+ 		netif_dbg(dev, timer, dev->net, "CDC: speed change (len %d)\n",

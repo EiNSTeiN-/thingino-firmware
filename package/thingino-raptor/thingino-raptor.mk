@@ -175,15 +175,6 @@ define THINGINO_RAPTOR_INSTALL_STREAM_CHOICES
 	} > $(TARGET_DIR)/var/www/a/stream-choices.js
 endef
 
-define THINGINO_RAPTOR_INSTALL_CONFIG
-	$(INSTALL) -D -m 0644 $(@D)/config/raptor.conf $(TARGET_DIR)/etc/raptor.conf
-	# Raptor reads repeated sections and uses the last value for each key.
-	defaults="$(BR2_EXTERNAL_THINGINO_PATH)/$(CAMERA_SUBDIR)/$(CAMERA)/raptor.defaults.conf"; \
-	if [ -f "$$defaults" ]; then \
-		{ printf '\n'; cat "$$defaults"; } >> $(TARGET_DIR)/etc/raptor.conf; \
-	fi
-endef
-
 define THINGINO_RAPTOR_INSTALL_TARGET_CMDS
 	# Install the thingino-agent backend adapter at the fixed path, overwriting
 	# the null fallback installed by thingino-agent.
@@ -197,7 +188,9 @@ define THINGINO_RAPTOR_INSTALL_TARGET_CMDS
 				$(TARGET_DIR)/usr/bin/$(t); \
 		fi$(sep))
 
-	$(THINGINO_RAPTOR_INSTALL_CONFIG)
+	# Config — use the canonical config from the raptor repo
+	$(INSTALL) -D -m 0644 $(@D)/config/raptor.conf \
+		$(TARGET_DIR)/etc/raptor.conf
 
 	# Web pages (editable on device)
 	$(INSTALL) -D -m 0644 $(@D)/rhd/index.html \

@@ -1,0 +1,107 @@
+Subject: [PATCH] ric: support a settling interval before dual-coil pulses
+
+Allow board metadata to request time with both outputs low before energizing
+either coil. Keep single-GPIO polarity and existing pulse duration behavior.
+
+diff --git a/ric/ric.h b/ric/ric.h
+index 2790732..640ce62 100644
+--- a/ric/ric.h
++++ b/ric/ric.h
+@@ -207,7 +207,8 @@ typedef struct {
+ 	/* Sample interval */
+ 	int poll_interval_ms;
+ 
+-	/* Dual-GPIO IR-cut coil pulse width */
++	/* Dual-GPIO IR-cut off time and coil pulse width */
++	unsigned int settle_us;
+ 	int pulse_ms;
+ 	bool pulse_ms_explicit; /* raptor.conf overrides device metadata */
+ } ric_config_t;
+diff --git a/ric/ric_daynight.c b/ric/ric_daynight.c
+index 614b6b0..1eda1a0 100644
+--- a/ric/ric_daynight.c
++++ b/ric/ric_daynight.c
+@@ -389,34 +389,23 @@ int ric_ircut_drive(ric_state_t *st, ric_mode_t pos)
+ 	if (c->gpio_ircut < 0)
+ 		return -1;
+ 
+-	if (pos == RIC_MODE_NIGHT) {
+-		if (c->gpio_ircut2 >= 0) {
+-			gpio_set(c->gpio_ircut, 0);
+-			gpio_set(c->gpio_ircut2, 1);
+-			usleep((useconds_t)c->pulse_ms * 1000);
+-			gpio_set(c->gpio_ircut, 0);
+-			gpio_set(c->gpio_ircut2, 0);
+-			RSS_INFO("ircut: gpio %d=0, gpio %d=0 (night)", c->gpio_ircut,
+-				 c->gpio_ircut2);
+-		} else {
+-			int raw = c->ircut_active_low ? 1 : 0;
+-			gpio_set(c->gpio_ircut, raw);
+-			RSS_INFO("ircut: gpio %d=%d (night)", c->gpio_ircut, raw);
+-		}
++	bool night = pos == RIC_MODE_NIGHT;
++	const char *mode = night ? "night" : "day";
++	if (c->gpio_ircut2 >= 0) {
++		int coil = night ? c->gpio_ircut2 : c->gpio_ircut;
++		gpio_set(c->gpio_ircut, 0);
++		gpio_set(c->gpio_ircut2, 0);
++		if (c->settle_us)
++			usleep(c->settle_us);
++		gpio_set(coil, 1);
++		usleep((useconds_t)c->pulse_ms * 1000);
++		gpio_set(coil, 0);
++		RSS_INFO("ircut: gpio %d=0, gpio %d=0 (%s)", c->gpio_ircut,
++			 c->gpio_ircut2, mode);
+ 	} else {
+-		if (c->gpio_ircut2 >= 0) {
+-			gpio_set(c->gpio_ircut, 1);
+-			gpio_set(c->gpio_ircut2, 0);
+-			usleep((useconds_t)c->pulse_ms * 1000);
+-			gpio_set(c->gpio_ircut, 0);
+-			gpio_set(c->gpio_ircut2, 0);
+-			RSS_INFO("ircut: gpio %d=0, gpio %d=0 (day)", c->gpio_ircut,
+-				 c->gpio_ircut2);
+-		} else {
+-			int raw = c->ircut_active_low ? 0 : 1;
+-			gpio_set(c->gpio_ircut, raw);
+-			RSS_INFO("ircut: gpio %d=%d (day)", c->gpio_ircut, raw);
+-		}
++		int raw = night ? c->ircut_active_low : !c->ircut_active_low;
++		gpio_set(c->gpio_ircut, raw);
++		RSS_INFO("ircut: gpio %d=%d (%s)", c->gpio_ircut, raw, mode);
+ 	}
+ 	return 0;
+ }
+diff --git a/ric/ric_json.c b/ric/ric_json.c
+index f5a3ca1..a6d5cfb 100644
+--- a/ric/ric_json.c
++++ b/ric/ric_json.c
+@@ -11,9 +11,10 @@
+  *                                (single inverted pin; the object is
+  *                                 the standard's only polarity escape
+  *                                 hatch, valid for the LED keys too)
+- *   "ircut": {"pin": [52, 53], "delay_us": 100000}
++ *   "ircut": {"pin": [52, 53], "delay_us": 100000, "settle_us": 10000}
+  *                                (dual-coil pair with its hardware
+- *                                 pulse width; first = day, second = night)
++ *                                 pulse width and optional off time;
++ *                                 first = day, second = night)
+  *   "ir850": 8 / "ir940": 9      (IR LED GPIOs)
+  *   "ir850": {"pwm_channel": 2, "pwm_level": 60}
+  *                                (IR LED bank on a PWM output, for a
+@@ -206,6 +207,15 @@ bad:
+  * round upward so conversion can never shorten a hardware pulse. */
+ static void ircut_object_timing(const cJSON *item, ric_config_t *c)
+ {
++	const cJSON *settle = cJSON_GetObjectItemCaseSensitive(item, "settle_us");
++	if (settle) {
++		if (cJSON_IsNumber(settle) && settle->valuedouble >= 0 &&
++		    settle->valuedouble <= 1000000)
++			c->settle_us = (unsigned int)settle->valueint;
++		else
++			RSS_WARN("gpio.ircut settle_us must be in 0..1000000");
++	}
++
+ 	if (c->pulse_ms_explicit)
+ 		return;
+ 	const cJSON *delay = cJSON_GetObjectItemCaseSensitive(item, "delay_us");

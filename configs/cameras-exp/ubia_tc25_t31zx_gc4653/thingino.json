@@ -1,5 +1,11 @@
 {
   "gpio": {
+    "ircut": {
+      "pin": [60, 63],
+      "mode": "pulse",
+      "delay_us": 250000,
+      "settle_us": 10000
+    },
     "mmc_cd": 61,
     "usb_en": 57
   }

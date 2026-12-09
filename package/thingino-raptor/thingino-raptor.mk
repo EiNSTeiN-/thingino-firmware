@@ -175,6 +175,13 @@ define THINGINO_RAPTOR_INSTALL_STREAM_CHOICES
 	} > $(TARGET_DIR)/var/www/a/stream-choices.js
 endef
 
+ifeq ($(BR2_PACKAGE_THINGINO_RAPTOR_IMAGE_FLIP_180),y)
+define THINGINO_RAPTOR_INSTALL_IMAGE_ORIENTATION
+	sed -E -i '/^\[image\]$$/,/^[[:space:]]*(#[[:space:]]*)?\[/s/^[#[:space:]]*(hflip|vflip)[[:space:]]*=.*/\1 = 1/' \
+		$(TARGET_DIR)/etc/raptor.conf
+endef
+endif
+
 define THINGINO_RAPTOR_INSTALL_TARGET_CMDS
 	# Install the thingino-agent backend adapter at the fixed path, overwriting
 	# the null fallback installed by thingino-agent.
@@ -191,6 +198,7 @@ define THINGINO_RAPTOR_INSTALL_TARGET_CMDS
 	# Config — use the canonical config from the raptor repo
 	$(INSTALL) -D -m 0644 $(@D)/config/raptor.conf \
 		$(TARGET_DIR)/etc/raptor.conf
+	$(THINGINO_RAPTOR_INSTALL_IMAGE_ORIENTATION)
 
 	# Web pages (editable on device)
 	$(INSTALL) -D -m 0644 $(@D)/rhd/index.html \

@@ -24,6 +24,12 @@ if BR2_PACKAGE_THINGINO_RAPTOR
 
 comment "Runtime settings (raptor.conf) live in: make raptor-menuconfig"
 
+config BR2_PACKAGE_THINGINO_RAPTOR_IMAGE_FLIP_180
+	bool "Default to flipping the image horizontally and vertically"
+	help
+	  Enable both ISP flip flags in the default configuration for a sensor
+	  mounted upside down. These remain editable in raptor.conf.
+
 menu "Daemon selection"
 
 config BR2_PACKAGE_THINGINO_RAPTOR_FULL

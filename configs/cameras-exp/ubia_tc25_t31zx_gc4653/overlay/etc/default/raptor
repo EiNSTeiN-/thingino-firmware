@@ -1,0 +1,2 @@
+# Give the GC4653 pipeline time to create the main ring during startup.
+RAPTOR_RING_TIMEOUT=15

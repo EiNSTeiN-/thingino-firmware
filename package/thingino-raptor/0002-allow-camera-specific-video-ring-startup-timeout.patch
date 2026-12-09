@@ -1,0 +1,33 @@
+Subject: [PATCH] init: allow camera profiles to adjust the video ring wait
+
+RVD can still initialize successfully after the five-second startup wait.
+If it does, the original init script has already skipped the consumers,
+including the RTSP daemon. Let a camera profile give the encoder more
+time through the existing /etc/default/raptor configuration.
+
+diff --git a/config/S31raptor b/config/S31raptor
+--- a/config/S31raptor
++++ b/config/S31raptor
+@@ -177,16 +177,18 @@ start() {
+ 	start-stop-daemon -S -b -x /usr/bin/rvd -- -c "$CONF"
+ 	printf "  %-4s started\n" "rvd"
+
+-	# Wait for main ring (up to 5 seconds)
++	# Wait for the main ring before starting its consumers.
++	ring_timeout=${RAPTOR_RING_TIMEOUT:-5}
++	[ "$ring_timeout" -gt 0 ] 2>/dev/null || ring_timeout=5
+ 	i=0
+-	while [ $i -lt 50 ] && [ ! -e ${SHMDIR}/rss_ring_main ]; do
++	while [ "$((i / 10))" -lt "$ring_timeout" ] && [ ! -e "$SHMDIR/rss_ring_main" ]; do
+ 		usleep 100000
+ 		i=$((i + 1))
+ 	done
+
+-	if [ ! -e ${SHMDIR}/rss_ring_main ]; then
+-		printf "  rvd  FAILED (no ring after 5s)\n"
++	if [ ! -e "$SHMDIR/rss_ring_main" ]; then
++		printf "  rvd  FAILED (no ring after %ss)\n" "$ring_timeout"
+ 		exit 1
+ 	fi
+
+ 	start_daemon rad $(daemon_env rad)

@@ -220,6 +220,9 @@ config BR2_ISP_CLK_220MHZ
 config BR2_ISP_CLK_225MHZ
 	bool "225 MHz"
 	depends on BR2_SOC_FAMILY = "t23" || BR2_SOC_FAMILY = "t31" || BR2_SOC_FAMILY = "t32" || BR2_SOC_FAMILY = "t33" || BR2_SOC_FAMILY = "c100" || BR2_SOC_FAMILY = "t40" || BR2_SOC_FAMILY = "t41"
+config BR2_ISP_CLK_240MHZ
+	bool "240 MHz"
+	depends on BR2_SOC_FAMILY = "t31"
 config BR2_ISP_CLK_250MHZ
 	bool "250 MHz"
 	depends on BR2_SOC_FAMILY = "t23" || BR2_SOC_FAMILY = "t31" || BR2_SOC_FAMILY = "t32" || BR2_SOC_FAMILY = "t33" || BR2_SOC_FAMILY = "c100" || BR2_SOC_FAMILY = "t40" || BR2_SOC_FAMILY = "t41"

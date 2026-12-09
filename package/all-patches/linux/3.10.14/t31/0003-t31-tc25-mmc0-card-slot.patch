@@ -1,0 +1,61 @@
+Subject: [PATCH] MIPS: T31: describe the TC25 removable SD slot
+
+The TC25 stock platform data uses an active-low card detect on PB29,
+a 24 MHz limit, and a 3.2–3.4 V OCR window for MMC0. Select those
+parameters only for the TC25 slot.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/arch/mips/xburst/soc-t31/Kconfig b/arch/mips/xburst/soc-t31/Kconfig
+--- a/arch/mips/xburst/soc-t31/Kconfig
++++ b/arch/mips/xburst/soc-t31/Kconfig
+@@ -19,6 +19,13 @@
+ 	  Select UART2 on PA10 and PA11 for boards wired to that pin group.
+ 	  Leave this disabled for the usual PC13 and PC14 pin group.
+ 
++config T31_TC25_MMC0
++	bool "Use the TC25 removable SD slot parameters"
++	depends on SOC_T31 && JZMMC_V12_MMC0
++	help
++	  Use active-low card detect on PB29, the TC25 voltage window
++	  and the 24 MHz clock limit for MMC0.
++
+ if CHIP_T31
+ source "arch/mips/xburst/soc-t31/chip-t31/Kconfig"
+ endif
+diff --git a/arch/mips/xburst/soc-t31/chip-t31/isvp/common/mmc.c b/arch/mips/xburst/soc-t31/chip-t31/isvp/common/mmc.c
+--- a/arch/mips/xburst/soc-t31/chip-t31/isvp/common/mmc.c
++++ b/arch/mips/xburst/soc-t31/chip-t31/isvp/common/mmc.c
+@@ -12,7 +12,11 @@
+ #ifdef CONFIG_JZMMC_V12_MMC0
+ static struct card_gpio tf_gpio = {
+ 	.wp	    	= {GPIO_MMC_WP_N,	GPIO_MMC_WP_N_LEVEL},
++#ifdef CONFIG_T31_TC25_MMC0
++	.cd			= {GPIO_PB(29),	LOW_ENABLE},
++#else
+ 	.cd			= {GPIO_MMC_CD_N,	GPIO_MMC_CD_N_LEVEL},
++#endif
+ 	.pwr		= {GPIO_MMC_PWR,	GPIO_MMC_PWR_LEVEL},
+ 	.rst		= {GPIO_MMC_RST_N,	GPIO_MMC_RST_N_LEVEL},
+ };
+@@ -21,14 +25,19 @@
+ struct jzmmc_platform_data tf_pdata = {
+ 	.removal  			= REMOVABLE,
+ 	.sdio_clk			= 1,
++#ifdef CONFIG_T31_TC25_MMC0
++	.ocr_avail			= MMC_VDD_32_33 | MMC_VDD_33_34,
++	.max_freq			= 24000000,
++#else
+ 	.ocr_avail			= MMC_VDD_27_28 | MMC_VDD_28_29 | MMC_VDD_29_30 |
+ 					  MMC_VDD_30_31 | MMC_VDD_31_32 | MMC_VDD_32_33 |
+ 					  MMC_VDD_33_34 | MMC_VDD_34_35 | MMC_VDD_35_36,
++	.max_freq			= CONFIG_MMC0_MAX_FREQ,
++#endif
+ 	.capacity  			= MMC_CAP_SD_HIGHSPEED | MMC_CAP_MMC_HIGHSPEED | MMC_CAP_4_BIT_DATA,
+ 	.pm_flags			= 0,
+ 	.recovery_info			= NULL,
+ 	.gpio				= &tf_gpio,
+-	.max_freq                       = CONFIG_MMC0_MAX_FREQ,
+ #ifdef CONFIG_MMC0_PIO_MODE
+ 	.pio_mode                       = 1,
+ #else

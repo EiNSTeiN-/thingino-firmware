@@ -125,16 +125,14 @@ define USBNET_LINUX_CONFIG_FIXUPS
 	$(call USBNET_LINUX_CONFIG_FIXUPS_CDC_NCM)
 endef
 
-# The host-side drivers above are modules. mdev has no MODALIAS rule and nothing
-# else modprobes them, so list them for S11modules or a plugged-in adapter would
-# never get a driver.
+# mdev has no MODALIAS rule, so list the drivers that S11modules should load.
 USBNET_MODULES = \
 	$(if $(BR2_PACKAGE_USBNET_CDC_ETHER),cdc_ether) \
 	$(if $(BR2_PACKAGE_USBNET_CDC_NCM),cdc_ncm) \
 	$(if $(BR2_PACKAGE_USBNET_ASIX),asix) \
 	$(if $(BR2_PACKAGE_USBNET_ASIX_179_178A),ax88179_178a) \
 	$(if $(BR2_PACKAGE_USBNET_R8152),r8152) \
-	$(if $(BR2_PACKAGE_USBNET_RNDIS),rndis_host)
+	$(if $(BR2_PACKAGE_USBNET_RNDIS_AUTOLOAD),rndis_host)
 
 define USBNET_INSTALL_MODULE_LIST
 	$(if $(strip $(USBNET_MODULES)), \

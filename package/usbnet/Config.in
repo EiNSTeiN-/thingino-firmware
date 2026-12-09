@@ -88,6 +88,14 @@ config BR2_PACKAGE_USBNET_RNDIS
 	  smartphones in USB tethering mode or cellular modems that expose an
 	  RNDIS interface.
 
+config BR2_PACKAGE_USBNET_RNDIS_AUTOLOAD
+	bool "Load RNDIS at startup"
+	depends on BR2_PACKAGE_USBNET_RNDIS
+	default y
+	help
+	  Load the RNDIS driver during boot. Disable this option to keep the
+	  module available for manual loading with modprobe rndis_host.
+
 config BR2_PACKAGE_USBNET_WWAN_SERIAL
 	bool "WWAN via USB SERIAL"
 	depends on BR2_PACKAGE_USBNET

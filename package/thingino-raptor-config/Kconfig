@@ -1546,6 +1546,14 @@ config RAPTOR_IRCUT_ADC_DAY
 	string "adc_day (default 600)"
 	default ""
 
+config RAPTOR_IRCUT_ADC_STARTUP_NIGHT
+	string "adc_startup_night (mV, empty uses day)"
+	default ""
+	help
+	  In automatic ADC mode, select night at startup when the
+	  first reading is at or below this level. The regular ADC
+	  thresholds apply to subsequent transitions.
+
 config RAPTOR_IRCUT_PHOTO_EV_DAY
 	string "photo_ev_day (photo trigger, default 188000)"
 	default ""

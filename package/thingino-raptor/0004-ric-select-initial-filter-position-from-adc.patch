@@ -1,0 +1,83 @@
+Subject: [PATCH] ric: select the initial filter position from ADC
+
+Allow boards to initialize the filter using a separate startup cutoff.
+On TC25 an AUX0 reading of 110 mV or below selects night before the
+runtime hysteresis thresholds take over.
+
+diff --git a/ric/ric.h b/ric/ric.h
+--- a/ric/ric.h
++++ b/ric/ric.h
+@@ -186,6 +186,7 @@
+ 
+ 	/* ADC trigger (trigger=adc only) */
+ 	int adc_channel; /* SU_ADC channel number (default 0) */
++	int adc_startup_night; /* Startup night threshold in mV; -1 keeps day */
+ 	int adc_night;	 /* ADC value below this → night (default 200) */
+ 	int adc_day;	 /* ADC value above this → day (default 600) */
+ 
+@@ -331,6 +332,7 @@
+ int ric_irled_manual(ric_state_t *st, bool bank940, bool on);
+ void ric_poll_exposure(ric_state_t *st);
+ bool ric_adc_start(ric_state_t *st);
++int ric_adc_read(ric_state_t *st);
+ void ric_adc_cleanup(ric_state_t *st);
+ 
+ /* ric_photo.c */
+diff --git a/ric/ric_daynight.c b/ric/ric_daynight.c
+--- a/ric/ric_daynight.c
++++ b/ric/ric_daynight.c
+@@ -74,7 +74,7 @@
+ 	return true;
+ }
+ 
+-static int adc_read(ric_state_t *st)
++int ric_adc_read(ric_state_t *st)
+ {
+ 	if (st->adc_fd < 0)
+ 		return -1;
+@@ -1155,7 +1155,7 @@
+ 		 * or camera sensor. No flip-flop, no calibration needed.
+ 		 * High ADC value = bright, low = dark.
+ 		 */
+-		int adc_val = adc_read(st);
++		int adc_val = ric_adc_read(st);
+ 		if (adc_val < 0) {
+ 			adc_note_failed_read(st);
+ 			return;
+diff --git a/ric/ric_main.c b/ric/ric_main.c
+--- a/ric/ric_main.c
++++ b/ric/ric_main.c
+@@ -149,6 +149,7 @@
+ 	c->adc_channel = rss_config_get_int(cfg, "ircut", "adc_channel", 0);
+ 	c->adc_night = rss_config_get_int(cfg, "ircut", "adc_night", 200);
+ 	c->adc_day = rss_config_get_int(cfg, "ircut", "adc_day", 600);
++	c->adc_startup_night = rss_config_get_int(cfg, "ircut", "adc_startup_night", -1);
+ 
+ 	/* Photo trigger thresholds (high ev = dark on Ingenic) */
+ 	c->photo.ev_night = (uint32_t)rss_config_get_int(cfg, "ircut", "photo_ev_night", 50000);
+@@ -760,14 +761,18 @@
+ 		}
+ 	}
+ 
+-	/* Apply initial mode -- force GPIOs to known state at startup */
++	/* Apply the initial mode once, before driving either IR-cut coil. */
++	ric_mode_t initial_mode = RIC_MODE_DAY;
++	if (st.settings.opmode == RIC_FORCE_NIGHT) {
++		initial_mode = RIC_MODE_NIGHT;
++	} else if (st.settings.opmode == RIC_AUTO && st.adc_initialized &&
++		   st.settings.adc_startup_night >= 0) {
++		int millivolts = ric_adc_read(&st);
++		if (millivolts >= 0 && millivolts <= st.settings.adc_startup_night)
++			initial_mode = RIC_MODE_NIGHT;
++	}
+ 	st.current_mode = RIC_MODE_UNSET;
+-	if (st.settings.opmode == RIC_FORCE_DAY)
+-		ric_set_mode(&st, RIC_MODE_DAY);
+-	else if (st.settings.opmode == RIC_FORCE_NIGHT)
+-		ric_set_mode(&st, RIC_MODE_NIGHT);
+-	else
+-		ric_set_mode(&st, RIC_MODE_DAY);
++	ric_set_mode(&st, initial_mode);
+ 
+ 	/* Control socket */
+ 	rss_mkdir_p(RSS_RUN_DIR);

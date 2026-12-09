@@ -231,6 +231,7 @@ str ircut night_fps RAPTOR_IRCUT_NIGHT_FPS
 str ircut adc_channel RAPTOR_IRCUT_ADC_CHANNEL
 str ircut adc_night RAPTOR_IRCUT_ADC_NIGHT
 str ircut adc_day RAPTOR_IRCUT_ADC_DAY
+str ircut adc_startup_night RAPTOR_IRCUT_ADC_STARTUP_NIGHT
 str ircut photo_ev_day RAPTOR_IRCUT_PHOTO_EV_DAY
 str ircut photo_ev_1lux RAPTOR_IRCUT_PHOTO_EV_1LUX
 str ircut photo_ev_3lux RAPTOR_IRCUT_PHOTO_EV_3LUX

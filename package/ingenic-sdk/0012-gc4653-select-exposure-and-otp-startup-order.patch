@@ -1,0 +1,86 @@
+sensor: t31 gc4653: allow configuring the 1440p linear startup
+
+The TC25 stock firmware starts the GC4653 at 1440 lines of integration
+and completes the OTP sequence before enabling the stream. Let a board
+profile select those settings while preserving the vendor defaults
+for other boards and the tables for other sensor modes.
+
+--- a/3.10.14/sensor-src/t31/gc4653.c
++++ b/3.10.14/sensor-src/t31/gc4653.c
+@@ -43,6 +43,10 @@
+ // ============================================================================
+ #define SENSOR_REG_END 0xffff
+ #define SENSOR_REG_DELAY 0x0000
++#define SENSOR_REG_STREAM 0x0100
++#define SENSOR_STREAM_ON 0x09
++#define SENSOR_REG_EXPOSURE_HIGH 0x0202
++#define SENSOR_REG_EXPOSURE_LOW 0x0203
+ 
+ // ============================================================================
+ // TIMING AND PERFORMANCE
+@@ -85,6 +89,14 @@
+ module_param(sensor_resolution, int, S_IRUGO);
+ MODULE_PARM_DESC(sensor_resolution, "Sensor resolution");
+ 
++static unsigned int init_exposure_lines;
++module_param(init_exposure_lines, uint, S_IRUGO);
++MODULE_PARM_DESC(init_exposure_lines, "1440p linear startup exposure in lines (0 uses the table)");
++
++static bool stream_after_otp;
++module_param(stream_after_otp, bool, S_IRUGO);
++MODULE_PARM_DESC(stream_after_otp, "Finish OTP setup before enabling the 1440p linear stream");
++
+ struct regval_list {
+     uint16_t reg_num;
+     unsigned char value;
+@@ -1039,17 +1051,43 @@
+ #endif
+ 
+ static int sensor_write_array(struct tx_isp_subdev *sd, struct regval_list *vals) {
++	bool linear_1440p = vals == sensor_init_regs_2560_1440_25fps_mipi;
++	unsigned int exposure = linear_1440p ? init_exposure_lines : 0;
++	bool defer_stream = linear_1440p && stream_after_otp;
++	bool enable_stream = false;
+ 	int ret;
+-	while (vals->reg_num != SENSOR_REG_END) {
++
++	if (exposure && (exposure < sensor_attr.min_integration_time_native ||
++			 exposure > sensor_attr.max_integration_time_native)) {
++		ISP_ERROR("%s: invalid startup exposure %u lines\n", SENSOR_NAME, exposure);
++		return -EINVAL;
++	}
++
++	for (; vals->reg_num != SENSOR_REG_END; vals++) {
++		unsigned char value = vals->value;
++
+ 		if (vals->reg_num == SENSOR_REG_DELAY) {
+-			private_msleep(vals->value);
+-		} else {
+-			ret = sensor_write(sd, vals->reg_num, vals->value);
+-			if (ret < 0)
+-				return ret;
++			private_msleep(value);
++			continue;
+ 		}
+-		vals++;
++		if (defer_stream && vals->reg_num == SENSOR_REG_STREAM &&
++		    value == SENSOR_STREAM_ON) {
++			enable_stream = true;
++			continue;
++		}
++		if (exposure && vals->reg_num == SENSOR_REG_EXPOSURE_HIGH)
++			value = exposure >> 8;
++		else if (exposure && vals->reg_num == SENSOR_REG_EXPOSURE_LOW)
++			value = exposure & 0xff;
++
++		ret = sensor_write(sd, vals->reg_num, value);
++		if (ret < 0)
++			return ret;
+ 	}
++
++	if (enable_stream)
++		return sensor_write(sd, SENSOR_REG_STREAM, SENSOR_STREAM_ON);
++
+ 	return 0;
+ }
+ 

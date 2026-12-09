@@ -78,7 +78,7 @@ Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
  	rss_audio_config_t ao_cfg = {
  		.sample_rate = pending_rate,
  		.samples_per_frame = pending_rate / 50,
-@@ -1098,16 +1139,18 @@
+@@ -1098,16 +1139,20 @@
  /* Complete a pending ao-drain once the ring is consumed up to the target.
   * ao_flush_buf blocks until the hardware has played everything queued, so
   * it must run here, in the thread that owns the AO channel. */
@@ -88,18 +88,20 @@ Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
  	if (!atomic_load(&ctx->drain_requested))
  		return;
 -	if (ring_attached && read_seq < atomic_load(&ctx->drain_target_seq))
-+	if (ring && read_seq < atomic_load(&ctx->drain_target_seq))
++	uint64_t target = atomic_load(&ctx->drain_target_seq);
++	/* read_seq is the next frame to read, including the final published frame. */
++	if (ring && target && read_seq <= target)
  		return;
  
  	int ret = RSS_HAL_CALL(ctx->ops, ao_flush_buf, ctx->hal_ctx);
  	if (ret != 0)
  		RSS_DEBUG("ao_flush_buf: %d", ret);
-+	else if (!ring || read_seq >= atomic_load(&rss_ring_get_header(ring)->write_seq))
++	else if (!ring || read_seq > atomic_load(&rss_ring_get_header(ring)->write_seq))
 +		ao_set_speaker_gate(ctx, false);
  
  	pthread_mutex_lock(&ctx->drain_mtx);
  	if (atomic_exchange(&ctx->drain_requested, 0))
-@@ -1122,6 +1165,8 @@
+@@ -1122,6 +1167,8 @@
  	rss_ring_t *ring = NULL;
  	uint8_t *buf = NULL;
  
@@ -108,7 +110,7 @@ Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
  	RSS_DEBUG("ao playback thread started");
  
  	while (rss_running(ctx->running) && !atomic_load(&ctx->stop)) {
-@@ -1134,7 +1179,7 @@
+@@ -1134,7 +1181,7 @@
  				RSS_HAL_CALL(ctx->ops, ao_clear_buf, ctx->hal_ctx);
  				RSS_DEBUG("ao: flushed hardware buffer");
  			}
@@ -117,7 +119,7 @@ Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
  			ring = rss_ring_open("speaker");
  			if (ring) {
  				rss_ring_check_version(ring, "speaker");
-@@ -1172,7 +1217,7 @@
+@@ -1172,7 +1219,7 @@
  				RSS_DEBUG("ao: flush requested, dropping ring");
  				break;
  			}
@@ -126,7 +128,7 @@ Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
  
  			uint32_t length = 0;
  			rss_ring_slot_t meta;
-@@ -1191,6 +1236,8 @@
+@@ -1191,6 +1238,8 @@
  					/* ~500ms idle (10 × 50ms) — close and wait for fresh ring
  					 */
  					if (idle_count >= 10) {
@@ -135,11 +137,12 @@ Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
  						RSS_DEBUG("speaker idle, closing ring");
  						break;
  					}
-@@ -1207,11 +1254,13 @@
+@@ -1207,11 +1256,14 @@
  			}
  			idle_count = 0;
  
-+			ao_set_speaker_gate(ctx, true);
++			if (length > 0)
++				ao_set_speaker_gate(ctx, true);
  			RSS_HAL_CALL(ctx->ops, ao_send_frame, ctx->hal_ctx, (const int16_t *)buf,
  				     length, true);
  		}
@@ -149,7 +152,7 @@ Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
  		free(buf);
  		buf = NULL;
  		rss_ring_release(ring);
-@@ -1224,6 +1273,7 @@
+@@ -1224,6 +1276,7 @@
  		rss_ring_release(ring);
  		rss_ring_close(ring);
  	}

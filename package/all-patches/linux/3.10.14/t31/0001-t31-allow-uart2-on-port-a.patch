@@ -1,0 +1,49 @@
+Subject: [PATCH] MIPS: T31: allow UART2 on PA10 and PA11
+
+The UbiA TC25 routes its UART2 console to the port A pins. Add that
+pin group as a board option and keep port C as the default.
+
+diff --git a/arch/mips/xburst/soc-t31/Kconfig b/arch/mips/xburst/soc-t31/Kconfig
+--- a/arch/mips/xburst/soc-t31/Kconfig
++++ b/arch/mips/xburst/soc-t31/Kconfig
+@@ -12,6 +12,13 @@
+ 
+ endchoice
+ 
++config T31_UART2_PORTA
++	bool "Use PA10/PA11 for T31 UART2"
++	depends on SOC_T31 && SERIAL_JZ47XX_UART2
++	help
++	  Select UART2 on PA10 and PA11 for boards wired to that pin group.
++	  Leave this disabled for the usual PC13 and PC14 pin group.
++
+ if CHIP_T31
+ source "arch/mips/xburst/soc-t31/chip-t31/Kconfig"
+ endif
+diff --git a/arch/mips/xburst/soc-t31/include/mach/platform.h b/arch/mips/xburst/soc-t31/include/mach/platform.h
+--- a/arch/mips/xburst/soc-t31/include/mach/platform.h
++++ b/arch/mips/xburst/soc-t31/include/mach/platform.h
+@@ -16,6 +16,8 @@
+ 	{ .name = "uart0", .port = GPIO_PORT_B, .func = GPIO_FUNC_0, .pins = 0xF << 19, }
+ #define UART1_PORTB							\
+ 	{ .name = "uart1", .port = GPIO_PORT_B, .func = GPIO_FUNC_0, .pins = 0x3 << 23, }
++#define UART2_PORTA							\
++	{ .name = "uart2", .port = GPIO_PORT_A, .func = GPIO_FUNC_2, .pins = 0x3 << 10, }
+ #define UART2_PORTC							\
+ 	{ .name = "uart2", .port = GPIO_PORT_C, .func = GPIO_FUNC_2, .pins = 0x3 << 13, }
+ /*******************************************************************************************************************/
+diff --git a/arch/mips/xburst/soc-t31/common/platform.c b/arch/mips/xburst/soc-t31/common/platform.c
+--- a/arch/mips/xburst/soc-t31/common/platform.c
++++ b/arch/mips/xburst/soc-t31/common/platform.c
+@@ -67,7 +67,11 @@
+ 	UART1_PORTB,
+ #endif
+ #ifdef CONFIG_SERIAL_JZ47XX_UART2
++#ifdef CONFIG_T31_UART2_PORTA
++	UART2_PORTA,
++#else
+ 	UART2_PORTC,
++#endif
+ #endif
+ #ifdef CONFIG_JZ_PWM_GPIO_B17
+ 	PWM_PORTB_BIT17,

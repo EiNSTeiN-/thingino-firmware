@@ -1,8 +1,8 @@
 Subject: [PATCH] mips: t31: support a console on UART2
 
 The UbiA TC25 exposes UART2 as its firmware console. Select it from
-TPL onward and mux PC13/PC14 to function 2, matching the T31 Linux
-UART2_PORTC definition. ISVP boards default to UART1.
+TPL onward and mux PA10/PA11 to function 2, matching the stock TC25
+bootloader. ISVP boards default to UART1.
 
 diff --git a/arch/mips/mach-xburst/t31/Kconfig b/arch/mips/mach-xburst/t31/Kconfig
 --- a/arch/mips/mach-xburst/t31/Kconfig
@@ -12,9 +12,9 @@ diff --git a/arch/mips/mach-xburst/t31/Kconfig b/arch/mips/mach-xburst/t31/Kconf
  	  development only; the production image uses the SFC-NOR SPL.
  
 +config T31_CONSOLE_UART2
-+	bool "T31 console on UART2 (PC13/PC14)"
++	bool "T31 console on UART2 (PA10/PA11)"
 +	help
-+	  Select UART2 on PC13/PC14 for TPL, SPL and U-Boot proper.
++	  Select UART2 on PA10/PA11 for TPL, SPL and U-Boot proper.
 +	  Enable this on boards that expose UART2 as the boot console.
 +
  config SYS_SOC
@@ -78,14 +78,14 @@ diff --git a/arch/mips/mach-xburst/t31/serial.c b/arch/mips/mach-xburst/t31/seri
 - * function 0) and disable pulls. Without this the SPL runs but the
 - * UART pads are not routed - silent on real silicon, masked by QEMU
 - * (no pad/pinmux model).
-+ * Route UART1 on PB23/PB24 to function 0 or UART2 on PC13/PC14 to
++ * Route UART1 on PB23/PB24 to function 0 or UART2 on PA10/PA11 to
 + * function 2. The T31 GPIO port stride is 0x1000. Clear INT and MASK
 + * to select device mode and program PAT1/PAT0 before using the UART.
   */
 -#define GPIO_PORTB_BASE	0xb0011000	/* 0xb0010000 + port B (1) * 0x1000 */
 +#ifdef CONFIG_T31_CONSOLE_UART2
-+#define T31_UART_GPIO_BASE	(GPIO_BASE + 0x2000)
-+#define T31_UART_PINS		(0x3u << 13)
++#define T31_UART_GPIO_BASE	GPIO_BASE
++#define T31_UART_PINS		(0x3u << 10)
 +#else
 +#define T31_UART_GPIO_BASE	(GPIO_BASE + 0x1000)
 +#define T31_UART_PINS		(0x3u << 23)

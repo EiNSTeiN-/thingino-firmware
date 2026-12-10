@@ -6,17 +6,21 @@ THINGINO_CORE_DEPENDENCIES = host-thingino-jct
 THINGINO_CORE_OUTPUT_FILE = $(TARGET_DIR)/etc/thingino.json
 THINGINO_CORE_STAGING_DIR = $(TARGET_DIR)/usr/share/thingino-defaults
 
-define THINGINO_CORE_INSTALL_TARGET_CMDS
-	# Create the base thingino.json and staging directory
+define THINGINO_CORE_STAGE_DEFAULTS
 	$(INSTALL) -D -m 0644 $(BR2_EXTERNAL_THINGINO_PATH)/configs/common.thingino.json \
 		$(THINGINO_CORE_OUTPUT_FILE)
 	$(INSTALL) -d $(THINGINO_CORE_STAGING_DIR)
 
-	# Stage camera-specific overrides for later merge
-	CAMERA_CONFIG=$(BR2_EXTERNAL_THINGINO_PATH)/$(CAMERA_SUBDIR)/$(CAMERA)/thingino.json; \
-	[ -f "$$CAMERA_CONFIG" ] && \
-		$(INSTALL) -m 0644 "$$CAMERA_CONFIG" $(THINGINO_CORE_STAGING_DIR)/90-camera.json || true
+	CAMERA_JSON="$(BR2_EXTERNAL_THINGINO_PATH)/$(CAMERA_SUBDIR)/$(CAMERA)/thingino.json"; \
+	if [ -f "$$CAMERA_JSON" ]; then \
+		$(INSTALL) -m 0644 "$$CAMERA_JSON" $(THINGINO_CORE_STAGING_DIR)/90-camera.json; \
+	else \
+		rm -f $(THINGINO_CORE_STAGING_DIR)/90-camera.json; \
+	fi
+endef
 
+define THINGINO_CORE_INSTALL_TARGET_CMDS
+	$(THINGINO_CORE_STAGE_DEFAULTS)
 	printf "thingino-core: staged %s\n" $(THINGINO_CORE_OUTPUT_FILE) 1>&2
 endef
 
@@ -24,10 +28,14 @@ endef
 # This runs after every package has installed its staging files, so there
 # is no race on thingino.json.
 define THINGINO_CORE_MERGE_THINGINO_JSON
+	# Refresh the source defaults even when the package install stamp is cached.
+	$(THINGINO_CORE_STAGE_DEFAULTS)
+
 	# Merge staging files in sorted (priority) order
 	for FRAGMENT in $(THINGINO_CORE_STAGING_DIR)/*.json; do \
-		[ -f "$$FRAGMENT" ] && \
-			$(HOST_DIR)/bin/jct "$(THINGINO_CORE_OUTPUT_FILE)" import "$$FRAGMENT" || true; \
+		if [ -f "$$FRAGMENT" ]; then \
+			$(HOST_DIR)/bin/jct "$(THINGINO_CORE_OUTPUT_FILE)" import "$$FRAGMENT" || exit 1; \
+		fi; \
 	done
 
 	# MMC roots have no /rom to layer over, so the user layers stay part of

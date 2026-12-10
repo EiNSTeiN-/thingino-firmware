@@ -254,8 +254,11 @@ $(KERNEL_BIN):
 	$(call thingino_run_build,$(BR2_MAKE) $(BR2_MAKE_JOBS) linux-rebuild)
 #	mv -vf $(OUTPUT_DIR)/images/uImage $@
 
-# rebuild rootfs (depends on kernel to ensure proper build order)
-$(ROOTFS_BIN): $(KERNEL_BIN)
+CAMERA_JSON_DIR := $(wildcard $(BR2_EXTERNAL)/$(CAMERA_SUBDIR)/$(CAMERA))
+CAMERA_JSON_INPUTS := $(CAMERA_JSON_DIR) $(wildcard $(addsuffix /thingino.json,$(CAMERA_JSON_DIR)))
+
+# Rebuild the rootfs when the kernel or the baked board defaults change.
+$(ROOTFS_BIN): $(KERNEL_BIN) $(BR2_EXTERNAL)/configs/common.thingino.json $(CAMERA_JSON_INPUTS)
 	@$(TEAL) "$@"
 	rm -f $(U_BOOT_ENV_TXT)
 	$(call thingino_run_build,$(BR2_MAKE) $(BR2_MAKE_JOBS) host-libyaml host-uboot-tools)

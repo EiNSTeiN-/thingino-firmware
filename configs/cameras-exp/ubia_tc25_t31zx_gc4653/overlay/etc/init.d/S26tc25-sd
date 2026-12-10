@@ -1,0 +1,38 @@
+#!/bin/sh
+
+# The stock storage worker tries partition 1 as VFAT, then the whole card.
+# Use Thingino's /mnt/<device> convention for the mounted data volume.
+is_mounted() {
+	grep -qs " $1 " /proc/mounts
+}
+
+case "$1" in
+	start)
+		for device in mmcblk0p1 mmcblk0; do
+			is_mounted "/mnt/$device" && exit 0
+		done
+		for device in mmcblk0p1 mmcblk0; do
+			[ -b "/dev/$device" ] || continue
+			mount_point="/mnt/$device"
+			mkdir -p "$mount_point" || exit 1
+			if mount -t vfat -o nodev,nosuid,noexec "/dev/$device" "$mount_point"; then
+				exit 0
+			fi
+			rmdir "$mount_point" 2>/dev/null
+		done
+		;;
+	stop)
+		for device in mmcblk0p1 mmcblk0; do
+			mount_point="/mnt/$device"
+			if is_mounted "$mount_point"; then
+				umount "$mount_point" || exit 1
+			fi
+		done
+		;;
+	*)
+		echo "Usage: $0 {start|stop}" >&2
+		exit 1
+		;;
+esac
+
+exit 0

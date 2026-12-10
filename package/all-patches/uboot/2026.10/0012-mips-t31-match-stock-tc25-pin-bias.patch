@@ -1,0 +1,141 @@
+Subject: [PATCH] mips: t31: match the TC25 NOR and UART2 pad bias
+
+The TC25 NOR loader makes PB15/PB16 unpulled GPIO inputs before
+starting the controller. It pulls PB11 and PA11 up before the first
+NOR command. Match the pin and bias setup in TPL, and preserve
+the PA11 pull-up when SPL initializes UART2 again.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/arch/mips/mach-xburst/t31/Kconfig b/arch/mips/mach-xburst/t31/Kconfig
+--- a/arch/mips/mach-xburst/t31/Kconfig
++++ b/arch/mips/mach-xburst/t31/Kconfig
+@@ -40,14 +40,16 @@
+ 	  Drive GPIO62 high before TPL configures the SFC for the NOR load.
+ 	  The UbiA TC25 stock loader initializes this pad in the first stage.
+ 
+ config T31_TC25_BOOT_PAD_CONFIG
+-	bool "Match the stock TC25 bootloader pad drive settings"
++	bool "Match the stock TC25 bootloader pad settings"
+ 	depends on TPL && !SPL_MMC && !SPL_XBURST1_SFC_NAND_BOOT
+ 	depends on !SPL_T31_USB_BOOT
+ 	help
+ 	  Use the TC25 stock NOR loader drive-strength write for PB0-PB5.
+ 	  Leave the other drive fields at their ROM or reset values.
++	  Set the shared NOR pad aliases and the stock bias on PB11
++	  and the UART2 RX pad during TPL.
+ 
+ config SYS_SOC
+ 	default "t31"
+ 
+diff --git a/arch/mips/mach-xburst/t31/sfc.c b/arch/mips/mach-xburst/t31/sfc.c
+--- a/arch/mips/mach-xburst/t31/sfc.c
++++ b/arch/mips/mach-xburst/t31/sfc.c
+@@ -25,8 +25,9 @@
+  * Copyright (c) 2019 Ingenic Semiconductor Co.,Ltd
+  */
+ 
+ #include <asm/io.h>
++#include <mach/gpio-pull.h>
+ #include <mach/t31.h>
+ #include <mach/t31-sfc.h>
+ 
+ /*
+@@ -39,8 +40,9 @@
+ #define SSI_CGU_CE	28
+ #define SSI_CGU_BUSY	27
+ #define SSI_CGU_STOP	26
+ 
++#define T31_GPIO_PXPUENS		0x114
+ #define T31_GPIO_PB_DRIVE_LOW_SET	(GPIO_BASE + 0x1134)
+ #define TC25_MSC0_DRIVE_SET		0x0aaa
+ 
+ /*
+@@ -110,28 +112,47 @@
+  * line-enable delays already programmed.
+  */
+ void t31_spl_sfc_clk_init(void)
+ {
++	void __iomem *port_a = (void __iomem *)GPIO_BASE;
++	void __iomem *port_b = (void __iomem *)(GPIO_BASE + 0x1000);
++
++	if (IS_ENABLED(CONFIG_TPL_BUILD) &&
++	    IS_ENABLED(CONFIG_T31_TC25_BOOT_PAD_CONFIG)) {
++		/* PB15/PB16 are the GPIO aliases of the two shared NOR pads. */
++		u32 pins = BIT(15) | BIT(16);
++
++		writel(pins, port_b + GPIO_PXINTC(0));
++		writel(pins, port_b + GPIO_PXMSKS(0));
++		writel(pins, port_b + GPIO_PXPAT1S(0));
++		writel(pins, port_b + GPIO_PXPAT0S(0));
++		xburst_gpio_pull_off_split(port_b, pins);
++	}
++
+ 	if (IS_ENABLED(CONFIG_TPL_BUILD) && IS_ENABLED(CONFIG_T31_TPL_PB30_HIGH)) {
+-		/* T31 port B starts 0x1000 bytes after port A. */
+-		void __iomem *port = (void __iomem *)(GPIO_BASE + 0x1000);
+ 		u32 pin = BIT(30);
+ 
+-		writel(pin, port + GPIO_PXINTC(0));
+-		writel(pin, port + GPIO_PXMSKS(0));
+-		writel(pin, port + GPIO_PXPAT1C(0));
+-		writel(pin, port + GPIO_PXPAT0S(0));
++		writel(pin, port_b + GPIO_PXINTC(0));
++		writel(pin, port_b + GPIO_PXMSKS(0));
++		writel(pin, port_b + GPIO_PXPAT1C(0));
++		writel(pin, port_b + GPIO_PXPAT0S(0));
++	}
++
++	if (IS_ENABLED(CONFIG_TPL_BUILD) &&
++	    IS_ENABLED(CONFIG_T31_TC25_BOOT_PAD_CONFIG)) {
++		/* Stock enables pull-ups on PB11 and the UART2 RX pad PA11. */
++		writel(BIT(11), port_b + T31_GPIO_PXPUENS);
++		writel(BIT(11), port_b + XBURST_GPIO_PXPDENC);
++		writel(BIT(11), port_a + T31_GPIO_PXPUENS);
+ 	}
+ 
+ 	if (IS_ENABLED(CONFIG_TPL_BUILD) && IS_ENABLED(CONFIG_T31_TPL_PB17_LOW)) {
+-		/* T31 port B starts 0x1000 bytes after port A. */
+-		void __iomem *port = (void __iomem *)(GPIO_BASE + 0x1000);
+ 		u32 pin = BIT(17);
+ 
+-		writel(pin, port + GPIO_PXINTC(0));
+-		writel(pin, port + GPIO_PXMSKS(0));
+-		writel(pin, port + GPIO_PXPAT0C(0));
+-		writel(pin, port + GPIO_PXPAT1C(0));
++		writel(pin, port_b + GPIO_PXINTC(0));
++		writel(pin, port_b + GPIO_PXMSKS(0));
++		writel(pin, port_b + GPIO_PXPAT0C(0));
++		writel(pin, port_b + GPIO_PXPAT1C(0));
+ 	}
+ 
+ 	ssi_clk_set_rate();
+ 
+diff --git a/arch/mips/mach-xburst/t31/serial.c b/arch/mips/mach-xburst/t31/serial.c
+--- a/arch/mips/mach-xburst/t31/serial.c
++++ b/arch/mips/mach-xburst/t31/serial.c
+@@ -73,17 +73,23 @@
+ #define G_PXPDENC	0x128
+ static void t31_console_pinmux(void)
+ {
+ 	void __iomem *port = (void __iomem *)T31_UART_GPIO_BASE;
++	u32 pull_off = T31_UART_PINS;
++
++	/* Preserve the PA11 pull-up set by TPL before loading SPL. */
++	if (!IS_ENABLED(CONFIG_TPL_BUILD) && IS_ENABLED(CONFIG_T31_CONSOLE_UART2) &&
++	    IS_ENABLED(CONFIG_T31_TC25_BOOT_PAD_CONFIG))
++		pull_off &= ~BIT(11);
+ 
+ 	writel(T31_UART_PINS, port + G_PXINTC);
+ 	writel(T31_UART_PINS, port + G_PXMSKC);
+ 	if (IS_ENABLED(CONFIG_T31_CONSOLE_UART2))
+ 		writel(T31_UART_PINS, port + G_PXPAT1S);
+ 	else
+ 		writel(T31_UART_PINS, port + G_PXPAT1C);
+ 	writel(T31_UART_PINS, port + G_PXPAT0C);
+-	writel(T31_UART_PINS, port + G_PXPUENC);
++	writel(pull_off, port + G_PXPUENC);
+ 	writel(T31_UART_PINS, port + G_PXPDENC);
+ }
+ 
+ void t31_spl_serial_init(void)

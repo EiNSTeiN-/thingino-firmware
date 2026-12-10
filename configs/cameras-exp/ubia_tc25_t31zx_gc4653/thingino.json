@@ -7,6 +7,10 @@
       "settle_us": 10000
     },
     "ir850": 38,
+    "white": {
+      "pin": 42,
+      "active_low": false
+    },
     "mmc_cd": 61,
     "speaker": {
       "pin": 45,

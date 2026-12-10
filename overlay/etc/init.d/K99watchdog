@@ -41,8 +41,9 @@ start() {
 		exit 1
 	fi
 
-	set -- -T "${watchdog_timeout:-60}"
-	if [ -n "$watchdog_interval" ]; then
+	timeout=${watchdog_timeout:-60}
+	set -- -T "$timeout"
+	if [ "$watchdog_interval" -gt 0 ] 2>/dev/null && [ "$watchdog_interval" -lt "$timeout" ] 2>/dev/null; then
 		set -- "$@" -t "$watchdog_interval"
 	fi
 	start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON" -- "$@" "${watchdog_device:-/dev/watchdog}"

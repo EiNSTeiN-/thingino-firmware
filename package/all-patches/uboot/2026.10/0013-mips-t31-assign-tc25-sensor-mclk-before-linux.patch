@@ -1,0 +1,44 @@
+Subject: [PATCH] mips: t31: assign the TC25 sensor clock before Linux
+
+The stock TC25 requests 27 MHz for CIM MCLK in SPL. The generic
+ISVP clock assignment selects VPLL with the inherited divider left
+at one. On TC25 Linux selects PA15 for MCLK before the sensor driver
+probes, so program the board's requested rate in U-Boot first.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/arch/mips/mach-xburst/t31/Kconfig b/arch/mips/mach-xburst/t31/Kconfig
+--- a/arch/mips/mach-xburst/t31/Kconfig
++++ b/arch/mips/mach-xburst/t31/Kconfig
+@@ -50,6 +50,14 @@
+ 	  Set the shared NOR pad aliases and the stock bias on PB11
+ 	  and the UART2 RX pad during TPL.
+ 
++config T31_BOOT_SENSOR_MCLK_HZ
++	int "Sensor master clock at Linux handoff (Hz)"
++	depends on CLK_INGENIC_T31 && TARGET_ISVP_T31
++	default 0
++	help
++	  Set a rate for CIM MCLK before the operating system selects its
++	  pinmux. Zero leaves the rate assignment to the operating system.
++
+ config SYS_SOC
+ 	default "t31"
+ 
+diff --git a/arch/mips/dts/t31-isvp.dtsi b/arch/mips/dts/t31-isvp.dtsi
+--- a/arch/mips/dts/t31-isvp.dtsi
++++ b/arch/mips/dts/t31-isvp.dtsi
+@@ -46,6 +46,13 @@
+ #else
+ &uart1 {
+ 	status = "okay";
++};
++#endif
++
++#if defined(CONFIG_T31_BOOT_SENSOR_MCLK_HZ) && CONFIG_T31_BOOT_SENSOR_MCLK_HZ > 0
++&cgu {
++	/* VPU, ISP, CIM, GMAC, in cgu assigned-clocks order. */
++	assigned-clock-rates = <0 0 CONFIG_T31_BOOT_SENSOR_MCLK_HZ 0>;
+ };
+ #endif
+ 

@@ -1,0 +1,166 @@
+Subject: [PATCH] MIPS: T31: receive stock ISP startup state on TC25
+
+Add an opt-in TC25 module for deployments that start the stock ISP
+coprocessor before Linux. Take ownership through the stock mailbox and
+expose its exposure, gain and day/night results as read-only module
+parameters. Keep the regular TC25 startup sequence as the default.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/arch/mips/xburst/soc-t31/Kconfig b/arch/mips/xburst/soc-t31/Kconfig
+--- a/arch/mips/xburst/soc-t31/Kconfig
++++ b/arch/mips/xburst/soc-t31/Kconfig
+@@ -39,6 +39,16 @@
+ 	  Apply the TC25 electrical settings for the MMC0 and SDIO pad
+ 	  groups and the board's GPIO pull table.
+ 
++config T31_TC25_ISP_HANDOFF
++	tristate "Receive the TC25 stock ISP startup state"
++	depends on T31_TC25_PAD_CONFIG && m
++	help
++	  Build the receiver for the stock RISC-V imaging coprocessor.
++	  Load tc25_isp_handoff before the ISP driver on images whose
++	  bootloader starts that core. The module rejects missing or
++	  unacknowledged handoffs. It exposes the accepted result under
++	  /sys/module/tc25_isp_handoff/parameters/.
++
+ if CHIP_T31
+ source "arch/mips/xburst/soc-t31/chip-t31/Kconfig"
+ endif
+diff --git a/arch/mips/xburst/soc-t31/common/Makefile b/arch/mips/xburst/soc-t31/common/Makefile
+--- a/arch/mips/xburst/soc-t31/common/Makefile
++++ b/arch/mips/xburst/soc-t31/common/Makefile
+@@ -27,3 +27,4 @@
+ obj-y += ddr.o
+ obj-y += proc.o
+ obj-y += jzfblcd/
++obj-$(CONFIG_T31_TC25_ISP_HANDOFF) += tc25_isp_handoff.o
+diff --git a/arch/mips/xburst/soc-t31/common/tc25_isp_handoff.c b/arch/mips/xburst/soc-t31/common/tc25_isp_handoff.c
+new file mode 100644
+--- /dev/null
++++ b/arch/mips/xburst/soc-t31/common/tc25_isp_handoff.c
+@@ -0,0 +1,124 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Read the TC25 stock ISP boot result before loading the Thingino ISP. */
++
++#include <linux/delay.h>
++#include <linux/errno.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/jiffies.h>
++#include <linux/module.h>
++
++#define TC25_ISP_RESULT      0x03700000
++#define TC25_ISP_CORE        0x12221000
++#define TC25_CPM_CLKGR0      0x10000020
++#define TC25_CLKGR0_RISCV    BIT(26)
++
++#define TC25_CORE_ENABLE     0x04
++#define TC25_CORE_RESET      0x08
++#define TC25_CORE_VECTOR     0x0c
++#define TC25_CORE_MAILBOX    0x10
++#define TC25_CORE_STOP       BIT(0)
++#define TC25_CORE_SRAM       0x12210000
++
++#define TC25_ISP_MAGIC       0x55aaaa55
++#define TC25_RESULT_LINES    0x18
++#define TC25_RESULT_AGAIN    0x1c
++#define TC25_RESULT_DGAIN    0x20
++#define TC25_RESULT_EV       0x74
++#define TC25_RESULT_FRAMES   0x78
++#define TC25_RESULT_AWB_R    0x84
++#define TC25_RESULT_AWB_B    0x88
++#define TC25_RESULT_MODE     0x9c
++
++static unsigned int ev, lines, again, dgain, red, blue, mode;
++module_param(ev, uint, 0444);
++module_param(lines, uint, 0444);
++module_param(again, uint, 0444);
++module_param(dgain, uint, 0444);
++module_param(red, uint, 0444);
++module_param(blue, uint, 0444);
++module_param(mode, uint, 0444);
++
++static bool __init core_is_clocked(void)
++{
++	void __iomem *clkgr = ioremap(TC25_CPM_CLKGR0, sizeof(u32));
++	bool enabled;
++
++	if (!clkgr)
++		return false;
++	enabled = !(readl(clkgr) & TC25_CLKGR0_RISCV);
++	iounmap(clkgr);
++	return enabled;
++}
++
++static int __init receive(void __iomem *result, void __iomem *core)
++{
++	unsigned long deadline = jiffies + HZ;
++	u32 frames;
++
++	if (readl(result) != TC25_ISP_MAGIC ||
++	    !(readl(core + TC25_CORE_ENABLE) & BIT(0)) ||
++	    readl(core + TC25_CORE_RESET) ||
++	    readl(core + TC25_CORE_VECTOR) != TC25_CORE_SRAM)
++		return -ENODEV;
++
++	do {
++		frames = readl(result + TC25_RESULT_FRAMES);
++		if (frames >= 6)
++			break;
++		usleep_range(1000, 2000);
++	} while (time_before(jiffies, deadline));
++	if (frames < 6 || frames > 13)
++		return -ETIMEDOUT;
++
++	writel(readl(core + TC25_CORE_MAILBOX) | TC25_CORE_STOP,
++	       core + TC25_CORE_MAILBOX);
++	deadline = jiffies + HZ;
++	while (readl(core + TC25_CORE_MAILBOX) & TC25_CORE_STOP) {
++		if (time_after_eq(jiffies, deadline))
++			return -ETIMEDOUT;
++		usleep_range(1000, 2000);
++	}
++
++	ev = readl(result + TC25_RESULT_EV);
++	lines = readl(result + TC25_RESULT_LINES);
++	again = readl(result + TC25_RESULT_AGAIN);
++	dgain = readl(result + TC25_RESULT_DGAIN);
++	red = readl(result + TC25_RESULT_AWB_R);
++	blue = readl(result + TC25_RESULT_AWB_B);
++	mode = readl(result + TC25_RESULT_MODE);
++	if (readl(result) != TC25_ISP_MAGIC)
++		return -EIO;
++
++	pr_info("tc25_isp_handoff: acknowledged at frame %u, EV %u, mode %u\n",
++		frames, ev, mode);
++	return 0;
++}
++
++static int __init tc25_isp_handoff_init(void)
++{
++	void __iomem *result, *core;
++	int ret = -ENOMEM;
++
++	if (!core_is_clocked())
++		return -ENODEV;
++	result = ioremap(TC25_ISP_RESULT, 0x100);
++	if (!result)
++		return ret;
++	core = ioremap(TC25_ISP_CORE, 0x20);
++	if (core) {
++		ret = receive(result, core);
++		iounmap(core);
++	}
++	iounmap(result);
++	return ret;
++}
++
++static void __exit tc25_isp_handoff_exit(void)
++{
++}
++
++module_init(tc25_isp_handoff_init);
++module_exit(tc25_isp_handoff_exit);
++MODULE_LICENSE("GPL");
++MODULE_DESCRIPTION("TC25 stock ISP startup handoff diagnostic");

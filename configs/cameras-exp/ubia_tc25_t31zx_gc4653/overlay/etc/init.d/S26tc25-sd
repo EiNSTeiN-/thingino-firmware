@@ -1,38 +1,64 @@
 #!/bin/sh
+set -eu
 
-# The stock storage worker tries partition 1 as VFAT, then the whole card.
-# Use Thingino's /mnt/<device> convention for the mounted data volume.
 is_mounted() {
-	grep -qs " $1 " /proc/mounts
+	grep -qs "^/dev/$1 /mnt/$1 " /proc/mounts
 }
 
-case "$1" in
-	start)
-		for device in mmcblk0p1 mmcblk0; do
-			is_mounted "/mnt/$device" && exit 0
-		done
-		for device in mmcblk0p1 mmcblk0; do
-			[ -b "/dev/$device" ] || continue
-			mount_point="/mnt/$device"
-			mkdir -p "$mount_point" || exit 1
-			if mount -t vfat -o nodev,nosuid,noexec "/dev/$device" "$mount_point"; then
-				exit 0
+mount_card() {
+	for device in mmcblk0p1 mmcblk0; do
+		is_mounted "$device" && return 0
+	done
+	for device in mmcblk0p1 mmcblk0; do
+		[ -b "/dev/$device" ] || continue
+		mount_point="/mnt/$device"
+		mkdir -p "$mount_point"
+		if ! mount -t vfat -o nodev,nosuid,noexec "/dev/$device" "$mount_point"; then
+			if [ -d "$mount_point" ]; then
+				rmdir "$mount_point" 2>/dev/null || :
 			fi
-			rmdir "$mount_point" 2>/dev/null
-		done
+			continue
+		fi
+		break
+	done
+}
+
+case "${1-}" in
+	start | stop)
+		action="$1"
 		;;
-	stop)
-		for device in mmcblk0p1 mmcblk0; do
-			mount_point="/mnt/$device"
-			if is_mounted "$mount_point"; then
-				umount "$mount_point" || exit 1
-			fi
-		done
+	hotplug)
+		case "${ACTION-}:${MDEV-}" in
+			add:mmcblk0 | add:mmcblk0p1) action=start ;;
+			remove:mmcblk0 | remove:mmcblk0p1) action=remove ;;
+			*) exit 0 ;;
+		esac
 		;;
 	*)
-		echo "Usage: $0 {start|stop}" >&2
+		echo "Usage: $0 {start|stop|hotplug}" >&2
 		exit 1
 		;;
 esac
 
-exit 0
+# The disk and its partition can generate concurrent events.
+exec 9>/tmp/tc25-sd.lock
+flock 9
+
+case "$action" in
+	start)
+		mount_card
+		;;
+	stop)
+		for device in mmcblk0p1 mmcblk0; do
+			if is_mounted "$device"; then
+				umount "/mnt/$device"
+			fi
+		done
+		;;
+	remove)
+		# The block device is already gone by the time mdev handles removal.
+		if is_mounted "$MDEV"; then
+			umount -l "/mnt/$MDEV"
+		fi
+		;;
+esac

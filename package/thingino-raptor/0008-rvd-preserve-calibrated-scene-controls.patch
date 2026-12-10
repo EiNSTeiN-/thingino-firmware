@@ -1,0 +1,26 @@
+Subject: [PATCH] rvd: allow calibrations to set the default scene controls
+
+On T31, setting either highlight depression or backlight compensation
+updates both fields in the ISP scene table. Skip the startup write for
+each control configured to use the calibration. Runtime control requests
+still use the HAL setters.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/rvd/rvd_pipeline.c b/rvd/rvd_pipeline.c
+--- a/rvd/rvd_pipeline.c
++++ b/rvd/rvd_pipeline.c
+@@ -460,8 +460,11 @@ static void rvd_apply_image_defaults(rvd_state_t *st)
+ 	RSS_HAL_CALL(st->ops, isp_set_max_dgain, st->hal_ctx, max_dgain);
+ 	RSS_HAL_CALL(st->ops, isp_set_dpc_strength, st->hal_ctx, dpc);
+ 	RSS_HAL_CALL(st->ops, isp_set_drc_strength, st->hal_ctx, drc);
+-	RSS_HAL_CALL(st->ops, isp_set_highlight_depress, st->hal_ctx, highlight);
+-	RSS_HAL_CALL(st->ops, isp_set_backlight_comp, st->hal_ctx, backlight);
++	/* The T31 setters can also reset the other calibrated scene control. */
++	if (highlight != -1)
++		RSS_HAL_CALL(st->ops, isp_set_highlight_depress, st->hal_ctx, highlight);
++	if (backlight != -1)
++		RSS_HAL_CALL(st->ops, isp_set_backlight_comp, st->hal_ctx, backlight);
+ 	RSS_HAL_CALL(st->ops, isp_set_defog_strength_adv, st->hal_ctx, &defog);
+ 	RSS_HAL_CALL(st->ops, isp_set_running_mode, st->hal_ctx, RSS_ISP_DAY);
+ 	ret = RSS_HAL_CALL(st->ops, isp_set_bypass, st->hal_ctx, 1);

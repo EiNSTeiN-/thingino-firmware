@@ -1,30 +1,30 @@
 Subject: [PATCH] hal: t31: apply TC25 first-frame sensor exposure and gain
 
-At startup the stock TC25 enables night capture with its default
-1440-line, highest-gain sensor profile. In daylight it caps the
-initial integration at 1440 lines and quantizes the residual gain.
-Use the thresholds observed from the stock GC4653 quantizer and
-set the paired sensor control before enabling the pipeline.
-The existing one-shot ISP exposure seed still handles the AE loop.
+Select the stock initialization profile before enabling the sensor.
+Night capture starts with the SENS register table alone. In daylight,
+cap the integration at 1440 lines and quantize the residual gain at
+the thresholds observed in the stock GC4653 routine. Keep using the
+existing one-shot ISP seed for subsequent automatic exposure updates.
 
 Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
 
 diff --git a/src/hal_common.c b/src/hal_common.c
 --- a/src/hal_common.c
 +++ b/src/hal_common.c
-@@ -1424,6 +1424,11 @@
+@@ -1424,6 +1424,12 @@
  #define TC25_HANDOFF_USED "/run/raptor-tc25-isp-handoff.used"
  #define TC25_HANDOFF_DAY 0u
  #define TC25_HANDOFF_MAX_MODE 4u
 +#define TC25_GC4653_INITIAL_LINES 1440u
 +#define TC25_GC4653_NIGHT_MV 110
++#define TC25_GC4653_INIT_AE_NIGHT UINT32_MAX
 +#define TC25_GC4653_GAIN_ONE 1024u
 +#define GC4653_INIT_AE_GAIN_BITS 8
 +#define GC4653_INIT_AE_PARAMETER "/sys/module/sensor_gc4653_t31/parameters/init_ae"
  #define JZ_ADC_ENABLE 0
  #define JZ_ADC_DISABLE 1
  
-@@ -1506,17 +1511,61 @@
+@@ -1506,17 +1512,63 @@
      return le32toh(ev);
  }
  
@@ -42,7 +42,8 @@ diff --git a/src/hal_common.c b/src/hal_common.c
 +    };
 +    const unsigned int last_gain = sizeof(gain_thresholds) / sizeof(gain_thresholds[0]) - 1;
 +    unsigned int lines = 0, gain = 0;
-+    if (millivolts >= 0 && millivolts <= TC25_GC4653_NIGHT_MV) {
++    bool night = millivolts >= 0 && millivolts <= TC25_GC4653_NIGHT_MV;
++    if (night) {
 +        lines = TC25_GC4653_INITIAL_LINES;
 +        gain = last_gain;
 +    } else if (millivolts > TC25_GC4653_NIGHT_MV && ev != 0 && ev <= INT32_MAX) {
@@ -61,8 +62,9 @@ diff --git a/src/hal_common.c b/src/hal_common.c
 +        return;
 +    }
 +    char text[16];
-+    int length = snprintf(text, sizeof(text), "%u\n",
-+                          (lines << GC4653_INIT_AE_GAIN_BITS) | gain);
++    uint32_t initial_ae = night ? TC25_GC4653_INIT_AE_NIGHT :
++                         (lines << GC4653_INIT_AE_GAIN_BITS) | gain;
++    int length = snprintf(text, sizeof(text), "%u\n", initial_ae);
 +    if (write(fd, text, length) != length)
 +        HAL_LOG_WARN("write GC4653 initial AE: %s", strerror(errno));
 +    else if (lines != 0)

@@ -1,63 +1,117 @@
-Subject: [PATCH] sensor: t31 gc4653: allow exposure and gain before first frame
+Subject: [PATCH] sensor: t31 gc4653: match TC25 SENS exposure and gain order
 
-Accept one paired exposure-lines and analog-gain-index setting for
-1440p linear startup. Apply the existing gain table after OTP and
-before streaming, with the same exposure limits as init_exposure_lines.
+Use the stock 1440p linear SENS integration and gain tuple when
+selected by the camera profile. Preserve the placement of the
+seven stock gain updates within the table. The daylight override
+writes lines and gain after OTP and before enabling the stream.
 
 Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
 
 diff --git a/3.10.14/sensor-src/t31/gc4653.c b/3.10.14/sensor-src/t31/gc4653.c
 --- a/3.10.14/sensor-src/t31/gc4653.c
 +++ b/3.10.14/sensor-src/t31/gc4653.c
-@@ -47,6 +47,7 @@
+@@ -47,6 +47,9 @@
  #define SENSOR_STREAM_ON 0x09
  #define SENSOR_REG_EXPOSURE_HIGH 0x0202
  #define SENSOR_REG_EXPOSURE_LOW 0x0203
 +#define SENSOR_START_AE_GAIN_BITS 8
++#define SENSOR_TC25_START_AE_NIGHT (~0U)
++#define SENSOR_TC25_INITIAL_LINES 1440U
  
  // ============================================================================
  // TIMING AND PERFORMANCE
-@@ -100,6 +101,10 @@
+@@ -100,6 +103,10 @@
  static bool stream_after_otp;
  module_param(stream_after_otp, bool, S_IRUGO);
  MODULE_PARM_DESC(stream_after_otp, "Finish OTP setup before enabling the 1440p linear stream");
 +
 +static unsigned int init_ae;
 +module_param(init_ae, uint, 0644);
-+MODULE_PARM_DESC(init_ae, "1440p linear startup: exposure lines in upper bits, gain index in low 8 bits (0 uses defaults)");
++MODULE_PARM_DESC(init_ae, "TC25 linear startup: 0 uses defaults, UINT_MAX selects night, others encode lines and an 8-bit gain index");
  
  struct regval_list {
      uint16_t reg_num;
-@@ -1054,12 +1059,22 @@
+@@ -1054,12 +1061,41 @@
  }
  #endif
  
 +static int sensor_set_analog_gain(struct tx_isp_subdev *sd, int value);
++
++static int sensor_write_coarse_gain(struct tx_isp_subdev *sd, const struct again_lut *gain)
++{
++	int ret = sensor_write(sd, 0x02b3, gain->reg2b3);
++	ret += sensor_write(sd, 0x02b4, gain->reg2b4);
++	ret += sensor_write(sd, 0x02b8, gain->reg2b8);
++	ret += sensor_write(sd, 0x02b9, gain->reg2b9);
++	return ret;
++}
 +
  static int sensor_write_array(struct tx_isp_subdev *sd, struct regval_list *vals) {
  	bool linear_1440p = vals == sensor_init_regs_2560_1440_25fps_mipi;
  	unsigned int exposure = linear_1440p ? init_exposure_lines : 0;
 +	unsigned int initial_ae = linear_1440p ? ACCESS_ONCE(init_ae) : 0;
 +	unsigned int gain_index = initial_ae & ((1U << SENSOR_START_AE_GAIN_BITS) - 1);
++	unsigned int day_lines = 0;
++	const struct again_lut *stock_gain = NULL;
  	bool defer_stream = linear_1440p && stream_after_otp;
  	bool enable_stream = false;
  	int ret;
 +
 +	if (initial_ae) {
-+		exposure = initial_ae >> SENSOR_START_AE_GAIN_BITS;
-+		if (!defer_stream || !exposure || gain_index >= ARRAY_SIZE(sensor_again_lut))
++		if (!defer_stream)
 +			return -EINVAL;
++		exposure = SENSOR_TC25_INITIAL_LINES;
++		stock_gain = &sensor_again_lut[ARRAY_SIZE(sensor_again_lut) - 1];
++		if (initial_ae != SENSOR_TC25_START_AE_NIGHT) {
++			day_lines = initial_ae >> SENSOR_START_AE_GAIN_BITS;
++			if (!day_lines || day_lines < sensor_attr.min_integration_time_native ||
++			    day_lines > sensor_attr.max_integration_time_native ||
++			    gain_index >= ARRAY_SIZE(sensor_again_lut))
++				return -EINVAL;
++		}
 +	}
  
  	if (exposure && (exposure < sensor_attr.min_integration_time_native ||
  			 exposure > sensor_attr.max_integration_time_native)) {
-@@ -1089,8 +1104,14 @@
- 			return ret;
- 	}
+@@ -1084,13 +1120,44 @@
+ 		else if (exposure && vals->reg_num == SENSOR_REG_EXPOSURE_LOW)
+ 			value = exposure & 0xff;
  
++		if (stock_gain) {
++			switch (vals->reg_num) {
++			case 0x0519:
++				value = stock_gain->reg519;
++				break;
++			case 0x0515:
++				value = stock_gain->reg515;
++				break;
++			case 0x02d9:
++				value = stock_gain->reg2d9;
++				break;
++			}
++		}
+ 		ret = sensor_write(sd, vals->reg_num, value);
+ 		if (ret < 0)
+ 			return ret;
+-	}
+-
 -	if (enable_stream)
++		/* SENS programs the remaining four gain registers after 0x02b0. */
++		if (stock_gain && vals->reg_num == 0x02b0) {
++			ret = sensor_write_coarse_gain(sd, stock_gain);
++			if (ret < 0)
++				return ret;
++		}
++	}
++
 +	if (enable_stream) {
-+		if (initial_ae) {
++		if (day_lines) {
++			ret = sensor_write(sd, SENSOR_REG_EXPOSURE_LOW, day_lines & 0xff);
++			if (ret < 0)
++				return ret;
++			ret = sensor_write(sd, SENSOR_REG_EXPOSURE_HIGH, day_lines >> 8);
++			if (ret < 0)
++				return ret;
 +			ret = sensor_set_analog_gain(sd, gain_index);
 +			if (ret < 0)
 +				return ret;
@@ -67,3 +121,17 @@ diff --git a/3.10.14/sensor-src/t31/gc4653.c b/3.10.14/sensor-src/t31/gc4653.c
  
  	return 0;
  }
+@@ -1179,12 +1246,8 @@
+ }
+ 
+ static int sensor_set_analog_gain(struct tx_isp_subdev *sd, int value) {
+-	int ret = 0;
+ 	struct again_lut *val_lut = sensor_again_lut;
+-	ret = sensor_write(sd, 0x02b3, val_lut[value].reg2b3);
+-	ret += sensor_write(sd, 0x02b4, val_lut[value].reg2b4);
+-	ret += sensor_write(sd, 0x02b8, val_lut[value].reg2b8);
+-	ret += sensor_write(sd, 0x02b9, val_lut[value].reg2b9);
++	int ret = sensor_write_coarse_gain(sd, &val_lut[value]);
+ 	ret += sensor_write(sd, 0x0515, val_lut[value].reg515);
+ 	ret += sensor_write(sd, 0x0519, val_lut[value].reg519);
+ 	ret += sensor_write(sd, 0x02d9, val_lut[value].reg2d9);

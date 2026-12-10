@@ -1,0 +1,54 @@
+Subject: [PATCH] mips: t31: defer TC25 USB PHY setup on NOR boot
+
+The stock TC25 leaves the USB PHY at its reset settings until Linux
+initializes DWC2. Allow the TC25 to skip eager PHY setup in board_init
+and call the board hook when the U-Boot driver-model host probes.
+
+diff --git a/arch/mips/mach-xburst/t31/Kconfig b/arch/mips/mach-xburst/t31/Kconfig
+--- a/arch/mips/mach-xburst/t31/Kconfig
++++ b/arch/mips/mach-xburst/t31/Kconfig
+@@ -58,6 +58,14 @@
+ 	  Set DDRC_CFG bit 22 and keep the controller state programmed
+ 	  by the stock TC25 initializer without applying a bank remap.
+ 
++config T31_DEFER_USB_PHY_INIT
++	bool "Initialize the USB PHY only when a host driver starts"
++	depends on TARGET_ISVP_T31 && DM_USB && USB_DWC2
++	help
++	  Keep the USB PHY in its initial state during an ordinary NOR boot,
++	  as on the UbiA TC25. Initialize it when the U-Boot DWC2 host is
++	  probed. Linux sets up the PHY when it starts its own driver.
++
+ config T31_BOOT_SENSOR_MCLK_HZ
+ 	int "Sensor master clock at Linux handoff (Hz)"
+ 	depends on CLK_INGENIC_T31 && TARGET_ISVP_T31
+diff --git a/board/ingenic/isvp-t31/isvp-t31.c b/board/ingenic/isvp-t31/isvp-t31.c
+--- a/board/ingenic/isvp-t31/isvp-t31.c
++++ b/board/ingenic/isvp-t31/isvp-t31.c
+@@ -230,8 +230,8 @@
+ 	{
+ 		ofnode otg = ofnode_path("/usb@13500000");
+ 
+-		if (ofnode_valid(otg) &&
+-		    usb_get_dr_mode(otg) == USB_DR_MODE_HOST)
++		if (!IS_ENABLED(CONFIG_T31_DEFER_USB_PHY_INIT) &&
++		    ofnode_valid(otg) && usb_get_dr_mode(otg) == USB_DR_MODE_HOST)
+ 			t31_usb_phy_init();
+ 	}
+ #endif
+diff --git a/drivers/usb/host/dwc2.c b/drivers/usb/host/dwc2.c
+--- a/drivers/usb/host/dwc2.c
++++ b/drivers/usb/host/dwc2.c
+@@ -1397,6 +1397,12 @@
+ 	if (ret)
+ 		return ret;
+ 
++	if (IS_ENABLED(CONFIG_T31_DEFER_USB_PHY_INIT)) {
++		ret = board_usb_init(dev_seq(dev), USB_INIT_HOST);
++		if (ret)
++			return ret;
++	}
++
+ 	return dwc2_init_common(dev, priv);
+ }
+ 

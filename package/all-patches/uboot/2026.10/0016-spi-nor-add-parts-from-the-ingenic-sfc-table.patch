@@ -1,0 +1,23 @@
+Subject: [PATCH] spi-nor: add 128-Mbit parts from the Ingenic SFC table
+
+The Ingenic SFC driver recognizes these four NOR IDs with 256-byte
+pages and the 0xd8 64 KiB block erase command. Add their geometry
+so SPL and U-Boot can load the kernel from any of these parts.
+Keep the bootloader on the standard single-lane read path.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/drivers/mtd/spi/spi-nor-ids.c b/drivers/mtd/spi/spi-nor-ids.c
+--- a/drivers/mtd/spi/spi-nor-ids.c
++++ b/drivers/mtd/spi/spi-nor-ids.c
+@@ -792,4 +792,10 @@ const struct flash_info spi_nor_ids[] = {
+ 	       SPI_NOR_HAS_LOCK | SPI_NOR_HAS_TB | SPI_NOR_HAS_SR3_WPS) },
+ #endif
++	/* 128-Mbit NOR parts in the Ingenic SFC platform table. */
++	{ INFO("sk25b128",     0x256018, 0, 64 * 1024, 256, 0) },
++	{ INFO("nm25q128evb",  0x522118, 0, 64 * 1024, 256, 0) },
++	{ INFO("dq25q128al",   0x546018, 0, 64 * 1024, 256, 0) },
++	{ INFO("xd25q128c",    0xd84018, 0, 64 * 1024, 256, 0) },
++
+ 	{ },
+ };

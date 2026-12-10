@@ -1,0 +1,132 @@
+Subject: [PATCH] hal: use the TC25 kernel ISP startup handoff
+
+Read the acknowledged exposure from the TC25 handoff module before
+starting the sensor. Keep the stock daylight policy and use the boot
+result at most once so daemon restarts use the current AUX0 table.
+Fall back to the normal table when the module supplies no usable result.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/src/hal_common.c b/src/hal_common.c
+--- a/src/hal_common.c
++++ b/src/hal_common.c
+@@ -1420,6 +1420,10 @@
+ #define T31_CID_START_EV 0x080000e6u
+ #define T31_START_EV_ENTRIES 485u
+ #define T31_START_EV_STEP_MV 10u
++#define TC25_HANDOFF_PARAMETERS "/sys/module/tc25_isp_handoff/parameters/"
++#define TC25_HANDOFF_USED "/run/raptor-tc25-isp-handoff.used"
++#define TC25_HANDOFF_DAY 0u
++#define TC25_HANDOFF_MAX_MODE 4u
+ #define JZ_ADC_ENABLE 0
+ #define JZ_ADC_DISABLE 1
+ 
+@@ -1439,40 +1443,97 @@
+     return millivolts;
+ }
+ 
+-static void hal_t31_seed_exposure(void)
++static bool hal_t31_read_handoff_value(const char *path, uint32_t *value)
++{
++    char text[12]; /* decimal uint32_t, newline and terminator */
++    int fd = open(path, O_RDONLY | O_CLOEXEC);
++    if (fd < 0)
++        return false;
++    ssize_t length = read(fd, text, sizeof(text) - 1);
++    close(fd);
++    if (length < 2 || text[length - 1] != '\n' || text[0] < '0' || text[0] > '9')
++        return false;
++
++    text[length - 1] = '\0';
++    char *end;
++    errno = 0;
++    unsigned long parsed = strtoul(text, &end, 10);
++    if (errno || end != text + length - 1 || parsed > INT32_MAX)
++        return false;
++    *value = (uint32_t)parsed;
++    return true;
++}
++
++static bool hal_t31_take_handoff(uint32_t *ev)
++{
++    uint32_t mode, startup_ev;
++    if (!hal_t31_read_handoff_value(TC25_HANDOFF_PARAMETERS "mode", &mode) ||
++        mode > TC25_HANDOFF_MAX_MODE ||
++        !hal_t31_read_handoff_value(TC25_HANDOFF_PARAMETERS "ev", &startup_ev) ||
++        (mode != TC25_HANDOFF_DAY && startup_ev == 0))
++        return false;
++
++    /* The module's boot result persists when the video daemon restarts. */
++    int claim = open(TC25_HANDOFF_USED, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++    if (claim < 0)
++        return false;
++    close(claim);
++    /* The stock driver explicitly sets the startup EV only in non-day modes. */
++    *ev = mode == TC25_HANDOFF_DAY ? 0 : startup_ev;
++    return true;
++}
++
++static uint32_t hal_t31_read_ambient_ev(int *millivolts)
+ {
+     const char *path = getenv("RSS_T31_STARTUP_AE_TABLE");
+     uint32_t ev = 0;
+ 
+     if (!path || !*path)
+-        return;
++        return 0;
+     int fd = open(path, O_RDONLY | O_CLOEXEC);
+     if (fd < 0) {
+         if (errno != ENOENT)
+             HAL_LOG_WARN("startup AE table: %s", strerror(errno));
+-        return;
++        return 0;
+     }
+ 
+-    int millivolts = hal_t31_read_aux0();
+-    unsigned int entry = (unsigned int)millivolts / T31_START_EV_STEP_MV;
+-    if (millivolts >= 0 && entry < T31_START_EV_ENTRIES &&
++    *millivolts = hal_t31_read_aux0();
++    unsigned int entry = (unsigned int)*millivolts / T31_START_EV_STEP_MV;
++    if (*millivolts >= 0 && entry < T31_START_EV_ENTRIES &&
+         pread(fd, &ev, sizeof(ev), entry * sizeof(ev)) != sizeof(ev))
+         ev = 0;
+     close(fd);
+-    ev = le32toh(ev);
++    return le32toh(ev);
++}
++
++static void hal_t31_seed_exposure(void)
++{
++    uint32_t ev;
++    int millivolts = -1;
++    bool handoff = hal_t31_take_handoff(&ev);
++    if (handoff && ev == 0) {
++        HAL_LOG_INFO("startup AE: TC25 daytime handoff");
++        return;
++    }
++    if (!handoff)
++        ev = hal_t31_read_ambient_ev(&millivolts);
+     if (ev == 0 || ev > INT32_MAX)
+         return;
+ 
+-    fd = open("/dev/isp-m0", O_RDWR | O_CLOEXEC);
++    int fd = open("/dev/isp-m0", O_RDWR | O_CLOEXEC);
+     if (fd < 0) {
+         HAL_LOG_WARN("startup AE control: %s", strerror(errno));
+         return;
+     }
+     struct v4l2_control ctrl = { .id = T31_CID_START_EV, .value = (int32_t)ev };
+-    if (ioctl(fd, VIDIOC_S_CTRL, &ctrl) == 0)
+-        HAL_LOG_INFO("startup AE: AUX0 %d mV, EV %u", millivolts, ev);
+-    else
++    if (ioctl(fd, VIDIOC_S_CTRL, &ctrl) == 0) {
++        if (handoff)
++            HAL_LOG_INFO("startup AE: TC25 handoff EV %u", ev);
++        else
++            HAL_LOG_INFO("startup AE: AUX0 %d mV, EV %u", millivolts, ev);
++    } else {
+         HAL_LOG_WARN("startup AE control: %s", strerror(errno));
++    }
+     close(fd);
+ }
+ #endif

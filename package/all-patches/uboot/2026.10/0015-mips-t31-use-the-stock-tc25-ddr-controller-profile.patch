@@ -1,0 +1,108 @@
+Subject: [PATCH] mips: t31: use the stock TC25 DDR controller profile
+
+The stock UbiA TC25 sets bit 22 of DDRC_CFG before sending DDR2
+mode-register commands and again when programming the controller.
+It then leaves DDRC_CTRL at 0x891e without the bank remap performed
+by the generic XBurst1 initializer. Reproduce those choices in the
+TC25 TPL with the existing T31X geometry and timings.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/arch/mips/mach-xburst/t31/Kconfig b/arch/mips/mach-xburst/t31/Kconfig
+--- a/arch/mips/mach-xburst/t31/Kconfig
++++ b/arch/mips/mach-xburst/t31/Kconfig
+@@ -51,6 +51,13 @@
+ 	  and the UART2 RX pad during TPL. Apply the stock SFC sampling
+ 	  delay and WP enable before the first NOR transfer.
+ 
++config T31_TC25_DDR_PROFILE
++	bool "Use the stock TC25 DDR controller profile during TPL"
++	depends on TPL && TARGET_ISVP_T31
++	help
++	  Set DDRC_CFG bit 22 and keep the controller state programmed
++	  by the stock TC25 initializer without applying a bank remap.
++
+ config T31_BOOT_SENSOR_MCLK_HZ
+ 	int "Sensor master clock at Linux handoff (Hz)"
+ 	depends on CLK_INGENIC_T31 && TARGET_ISVP_T31
+diff --git a/drivers/ram/ingenic/ddr_t31.c b/drivers/ram/ingenic/ddr_t31.c
+--- a/drivers/ram/ingenic/ddr_t31.c
++++ b/drivers/ram/ingenic/ddr_t31.c
+@@ -141,12 +141,13 @@
+ 		remap_swap(0 + num - 1, start + num - 1);
+ }
+ 
+-static void ddr_controller_init(const struct ingenic_t31_ddr_params *cfg)
++static void ddr_controller_init(const struct ingenic_t31_ddr_params *cfg,
++				u32 ddrc_cfg)
+ {
+ 	ddr_writel(DDRC_CTRL_CKE | DDRC_CTRL_ALH, DDRC_CTRL);
+ 	ddr_writel(0, DDRC_CTRL);
+ 
+-	ddr_writel(cfg->ddrc_cfg, DDRC_CFG);
++	ddr_writel(ddrc_cfg, DDRC_CFG);
+ 
+ 	ddr_writel(cfg->ddrc_timing[0], DDRC_TIMING(1));
+ 	ddr_writel(cfg->ddrc_timing[1], DDRC_TIMING(2));
+@@ -178,7 +179,8 @@
+ 	phy_writel(0xa0, INNO_TRAINING_CTRL);
+ }
+ 
+-static void ddr_inno_phy_init(const struct ingenic_t31_ddr_params *cfg)
++static void ddr_inno_phy_init(const struct ingenic_t31_ddr_params *cfg,
++			     u32 ddrc_cfg)
+ {
+ 	bool ddr3 = (cfg->type == T31_DDR_TYPE_DDR3);
+ 	u32 reg = 0;
+@@ -233,7 +235,7 @@
+ 		udelay(500);
+ 	}
+ 
+-	writel(cfg->ddrc_cfg, (void __iomem *)REG_DDR_CFG);
++	writel(ddrc_cfg, (void __iomem *)REG_DDR_CFG);
+ 	writel(0x0a, (void __iomem *)REG_DDR_CTRL);
+ 
+ 	if (ddr3) {
+@@ -320,6 +322,10 @@
+ /* Top-level DDR2/DDR3 init (innophy path of the vendor sdram_init()). */
+ static int ingenic_t31_ddr_sdram_init(const struct ingenic_t31_ddr_params *cfg)
+ {
++	bool stock_tc25 = IS_ENABLED(CONFIG_TPL_BUILD) &&
++			  IS_ENABLED(CONFIG_T31_TC25_DDR_PROFILE);
++	u32 ddrc_cfg = cfg->ddrc_cfg;
++
+ 	/*
+ 	 * One-shot: DDR may be brought up imperatively from board_init_f
+ 	 * (before spl_init, so the DM scan's heap/stack land in real DRAM
+@@ -331,19 +337,23 @@
+ 		return 0;
+ 	ddr_done = true;
+ 
++	if (stock_tc25)
++		ddrc_cfg |= BIT(22);
++
+ 	ddr_clk_set_rate(cfg);
+ 	reset_dll();
+ 
+ 	reset_controller();
+ 
+-	ddr_inno_phy_init(cfg);
+-
+-	ddr_controller_init(cfg);
+-
+-	/* open remap function */
+-	mem_remap(cfg);
+-	/* must modify after opening remap function */
+-	ddr_writel(cfg->ddrc_ctrl & 0xffff07ff, DDRC_CTRL);
++	ddr_inno_phy_init(cfg, ddrc_cfg);
++
++	ddr_controller_init(cfg, ddrc_cfg);
++
++	if (!stock_tc25) {
++		mem_remap(cfg);
++		/* Rewrite DDRC_CTRL after applying the bank remap. */
++		ddr_writel(cfg->ddrc_ctrl & 0xffff07ff, DDRC_CTRL);
++	}
+ 
+ 	ddr_writel(ddr_readl(DDRC_STATUS) & ~DDRC_DSTATUS_MISS, DDRC_STATUS);
+ 	ddr_writel(0, DDRC_DLP);

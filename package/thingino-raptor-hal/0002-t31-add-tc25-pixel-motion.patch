@@ -31,28 +31,28 @@ Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
  /* ================================================================
 --- a/src/hal_common.c
 +++ b/src/hal_common.c
-@@ -473,6 +473,10 @@
- #ifdef PERSONDET
+@@ -474,6 +474,10 @@
  extern void *hal_ivs_create_persondet_interface(void *ctx, void *param);
  extern int hal_ivs_destroy_persondet_interface(void *ctx, void *handle);
+ #endif
 +#ifdef PLATFORM_T31
 +extern void *hal_ivs_create_tc25_motion(void *ctx, int width, int height);
 +extern int hal_ivs_destroy_tc25_motion(void *ctx, void *handle);
 +#endif
- #endif
  /* JZDL uses standalone API (hal_jzdl_create/detect/destroy), not IVS interface */
  static void *hal_ivs_create_jzdl_stub(void *ctx, void *param)
-@@ -1293,6 +1297,10 @@
- #ifdef PERSONDET
+ {
+@@ -1294,6 +1298,10 @@
      .ivs_create_persondet_interface = hal_ivs_create_persondet_interface,
      .ivs_destroy_persondet_interface = hal_ivs_destroy_persondet_interface,
+ #endif
 +#ifdef PLATFORM_T31
 +    .ivs_create_tc25_motion = hal_ivs_create_tc25_motion,
 +    .ivs_destroy_tc25_motion = hal_ivs_destroy_tc25_motion,
 +#endif
- #endif
      .ivs_create_jzdl_interface = hal_ivs_create_jzdl_stub,
      .ivs_destroy_jzdl_interface = hal_ivs_destroy_jzdl_stub,
+
 --- /dev/null
 +++ b/src/motion-pixel-mask.h
 @@ -0,0 +1,42 @@

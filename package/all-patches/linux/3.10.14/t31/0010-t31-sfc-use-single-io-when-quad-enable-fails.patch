@@ -1,0 +1,252 @@
+Subject: [PATCH] t31: sfc: use single I/O when quad enable fails
+
+The controller issues quad reads and page programs even when the flash
+does not acknowledge QE. The TC25 image panics on root mount with the
+emulated IS25LP128 ID when the controller sends those quad commands.
+
+Check the status read before selecting quad transfers and retain a
+single-I/O fallback for that flash. Serialize the whole configured status
+word so parts needing a two-byte write receive the configured QE value.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/drivers/mtd/devices/jz_sfc.h b/drivers/mtd/devices/jz_sfc.h
+--- a/drivers/mtd/devices/jz_sfc.h
++++ b/drivers/mtd/devices/jz_sfc.h
+@@ -188,6 +188,12 @@
+ 	unsigned    len;
+ };
+ 
++enum sfc_quad_state {
++	SFC_QUAD_UNTRIED,
++	SFC_QUAD_READY,
++	SFC_QUAD_UNAVAILABLE,
++};
++
+ struct jz_sfc {
+ 	struct mtd_info     mtd;
+ 	struct device		*dev;
+@@ -220,6 +226,7 @@
+ 
+ 	struct spi_nor_platform_data *board_info;
+ 	unsigned int board_info_size;
++	enum sfc_quad_state quad_state;
+ 
+ 	/* temp buffers */
+ 	unsigned char   *swap_buf;
+diff --git a/drivers/mtd/devices/jz_sfc.c b/drivers/mtd/devices/jz_sfc.c
+--- a/drivers/mtd/devices/jz_sfc.c
++++ b/drivers/mtd/devices/jz_sfc.c
+@@ -112,7 +112,6 @@
+ 
+ struct mtd_partition *jz_mtd_partition;
+ struct spi_nor_platform_data *board_info;
+-int quad_mode = 0;
+ 
+ 
+ static  struct sfc_nor_info * check_cmd(int cmd)
+@@ -333,7 +332,10 @@
+ 	if((flash->nor_info->addr_len !=0)&&(flash->nor_info->daten == 1)){
+ 		if(flash->rw_mode & R_MODE){
+ #ifdef CONFIG_SPI_QUAD
+-			sfc_mode(flash,0,flash->board_info->quad_mode->sfc_mode);
++			if (flash->quad_state == SFC_QUAD_READY)
++				sfc_mode(flash, 0, flash->board_info->quad_mode->sfc_mode);
++			else
++				sfc_mode(flash, 0, 0);
+ #else
+ 			sfc_mode(flash,0,flash->sfc_mode);
+ #endif
+@@ -402,7 +404,7 @@
+ 
+ 
+ #ifdef CONFIG_SPI_QUAD
+-	flash->sfc_mode = TRAN_SPI_QUAD;
++	flash->sfc_mode = flash->quad_state == SFC_QUAD_READY ? TRAN_SPI_QUAD : 0;
+ #else
+ 	flash->sfc_mode = 0;
+ #endif
+@@ -626,51 +628,61 @@
+ #ifdef CONFIG_SPI_QUAD
+ static int jz_spi_norflash_set_quad_mode(struct jz_sfc *flash)
+ {
+-	int status = 0, ret = 0;
+-	unsigned char command_stage1[1];
+-	unsigned char command_stage2[16];
+-	struct sfc_transfer transfer[1];
+-
+-	if(flash->board_info->quad_mode != NULL){
+-		jz_spi_norflash_write_enable(flash);
+-
+-		command_stage1[0] = flash->board_info->quad_mode->WRSR_CMD;//CMD_WRSR_1;
+-		command_stage2[0] = flash->board_info->quad_mode->WRSR_DATE;//0x2;
+-		transfer[0].tx_buf  = command_stage1;
+-		transfer[0].tx_buf1 = command_stage2;
+-		transfer[0].rx_buf =  NULL;
+-		transfer[0].len = flash->board_info->quad_mode->WD_DATE_SIZE,//1;//sizeof(command_stage2);
+-		ret = jz_sfc_pio_txrx(flash, transfer);
+-		if(ret != transfer[0].len)
+-			dev_err(flash->dev,"the transfer length is error,%d,%s\n",__LINE__,__func__);
+-
+-		ret = jz_spi_norflash_wait_till_ready(flash);
+-		if (ret)
+-			return ret;
+-
+-		/*read the quad mode register*/
+-		command_stage1[0] = flash->board_info->quad_mode->RDSR_CMD;
+-		transfer[0].tx_buf = command_stage1;
+-		transfer[0].tx_buf1 = NULL;
+-		transfer[0].rx_buf = command_stage2;
+-		transfer[0].len = flash->board_info->quad_mode->RD_DATE_SIZE;//1;//sizeof(command_stage2);
+-		ret = jz_sfc_pio_txrx(flash, transfer);
+-		if(ret != transfer[0].len){
+-			dev_err(flash->dev,"the transfer length is error,%d,%s\n",__LINE__,__func__);
+-			return -EROFS;
+-		}
+-		status = command_stage2[0];
+-
+-		if (!(status & flash->board_info->quad_mode->RDSR_DATE)) {
+-			return -EROFS;
+-		}
+-
+-		quad_mode = 1;
+-	}else{
+-		dev_err(flash->dev,"the struct quad_mode is NULL , %d,%s\n",__LINE__,__func__);
+-
+-	}
+-	return 0;
++	const struct spi_quad_mode *profile = flash->board_info->quad_mode;
++	struct sfc_transfer transfer = { };
++	unsigned char command;
++	__le32 data;
++	int ret;
++
++	if (!profile || !profile->WD_DATE_SIZE ||
++	    profile->WD_DATE_SIZE > sizeof(data) || !profile->RD_DATE_SIZE ||
++	    profile->RD_DATE_SIZE > sizeof(data))
++		return -EINVAL;
++
++	ret = jz_spi_norflash_write_enable(flash);
++	if (ret)
++		return ret;
++
++	command = profile->WRSR_CMD;
++	data = cpu_to_le32(profile->WRSR_DATE);
++	transfer.tx_buf = &command;
++	transfer.tx_buf1 = &data;
++	transfer.len = profile->WD_DATE_SIZE;
++	ret = jz_sfc_pio_txrx(flash, &transfer);
++	if (ret != transfer.len)
++		return ret < 0 ? ret : -EIO;
++
++	ret = jz_spi_norflash_wait_till_ready(flash);
++	if (ret)
++		return ret;
++
++	command = profile->RDSR_CMD;
++	data = 0;
++	transfer.tx_buf1 = NULL;
++	transfer.rx_buf = &data;
++	transfer.len = profile->RD_DATE_SIZE;
++	ret = jz_sfc_pio_txrx(flash, &transfer);
++	if (ret != transfer.len)
++		return ret < 0 ? ret : -EIO;
++
++	return (le32_to_cpu(data) & profile->RDSR_DATE) ? 0 : -EIO;
++}
++
++static bool jz_spi_norflash_use_quad(struct jz_sfc *flash)
++{
++	if (flash->quad_state == SFC_QUAD_UNTRIED) {
++		int ret = jz_spi_norflash_set_quad_mode(flash);
++
++		if (ret) {
++			flash->quad_state = SFC_QUAD_UNAVAILABLE;
++			dev_warn(flash->dev,
++				 "quad enable unconfirmed (%d), using single I/O\n", ret);
++		} else {
++			flash->quad_state = SFC_QUAD_READY;
++		}
++	}
++
++	return flash->quad_state == SFC_QUAD_READY;
+ }
+ #endif
+ 
+@@ -831,16 +843,10 @@
+ 
+ 	jz_spi_norflash_set_address_mode(flash,1);
+ 
++	command_stage1[0] = SPINOR_OP_READ;
+ #ifdef CONFIG_SPI_QUAD
+-	if(quad_mode == 0)
+-		jz_spi_norflash_set_quad_mode(flash);
+-#endif
+-
+-
+-#ifdef CONFIG_SPI_QUAD
+-	command_stage1[0] = flash->board_info->quad_mode->cmd_read;//SPINOR_OP_READ_1_1_4;
+-#else
+-	command_stage1[0] = SPINOR_OP_READ;//SPINOR_OP_READ_FAST;
++	if (jz_spi_norflash_use_quad(flash))
++		command_stage1[0] = flash->board_info->quad_mode->cmd_read;
+ #endif
+ 
+     /*printk("[Debug-%s-%d]--len = %d----\n",__func__,__LINE__,len);*/
+@@ -933,9 +939,10 @@
+ 
+ 	jz_spi_norflash_set_address_mode(flash,1);
+ 
++	command_stage1[0] = SPINOR_OP_PP;
+ #ifdef CONFIG_SPI_QUAD
+-	if(quad_mode == 0)
+-		jz_spi_norflash_set_quad_mode(flash);
++	if (jz_spi_norflash_use_quad(flash))
++		command_stage1[0] = SPINOR_OP_QPP;
+ #endif
+ 	/* less than mtd->writesize */
+ 		ret = jz_spi_norflash_write_enable(flash);
+@@ -947,11 +954,6 @@
+ 		}
+ 
+ 
+-#ifdef CONFIG_SPI_QUAD
+-		command_stage1[0] = SPINOR_OP_QPP;
+-#else
+-		command_stage1[0] = SPINOR_OP_PP;
+-#endif
+ 		/*
+ 		command_stage1[1] = to >> 16;
+ 		command_stage1[2] = to >> 8;
+@@ -993,11 +995,6 @@
+ 		}
+ 
+ 
+-#ifdef CONFIG_SPI_QUAD
+-		command_stage1[0] = SPINOR_OP_QPP;
+-#else
+-		command_stage1[0] = SPINOR_OP_PP;
+-#endif
+ 		/*
+ 		command_stage1[1] = (to + i) >> 16;
+ 		command_stage1[2] = (to + i) >> 8;
+@@ -1077,7 +1074,7 @@
+ 	}
+ 
+ 	if (i == flash->board_info_size) {
+-		if ((id != 0)&&(id != 0xff)&&(quad_mode == 0)){
++		if ((id != 0)&&(id != 0xff)&&(flash->quad_state == SFC_QUAD_UNTRIED)){
+ 			board_info = &flash->board_info[0];
+ 			printk("the id code = %x, the flash name is %s\n",id,board_info->name);
+ 			printk("#####unsupport ID is %04x if the id not be 0x00,the flash can be ok,but the quad mode may be not support!!!!! \n",id);
+@@ -1238,7 +1235,9 @@
+ 	flash->board_info   = board_info;
+ 
+ #ifdef CONFIG_SPI_QUAD
+-	printk("the flash->board_info->quad_mode = %x\n",flash->board_info->quad_mode->cmd_read);
++	if (flash->board_info->quad_mode)
++		printk("the flash->board_info->quad_mode = %x\n",
++		       flash->board_info->quad_mode->cmd_read);
+ #endif
+ 	jz_mtd_partition = board_info->mtd_partition;
+ 	num_partition_info = board_info->num_partition_info;

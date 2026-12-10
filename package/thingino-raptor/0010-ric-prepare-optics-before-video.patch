@@ -1,0 +1,192 @@
+Subject: [PATCH] ric: prepare board optics before starting video
+
+The TC25 stock loader selects the IR-cut position and lamp using AUX0
+before enabling the sensor. Let S31raptor opt in to starting ric first
+and wait for the coil pulse and lamp state. Keep the same ric instance
+for ISP control and limit how long video startup waits on optics.
+
+diff --git a/ric/ric.h b/ric/ric.h
+--- a/ric/ric.h
++++ b/ric/ric.h
+@@ -322,6 +322,8 @@
+ 
+ /* ric_daynight.c */
+ void ric_gpio_init(ric_state_t *st);
++void ric_apply_optics(ric_state_t *st, ric_mode_t mode);
++void ric_commit_mode(ric_state_t *st, ric_mode_t mode);
+ void ric_set_mode(ric_state_t *st, ric_mode_t mode);
+ void ric_trigger_rearm(ric_state_t *st);
+ void ric_force_mode(ric_state_t *st, ric_mode_t mode);
+diff --git a/ric/ric_daynight.c b/ric/ric_daynight.c
+--- a/ric/ric_daynight.c
++++ b/ric/ric_daynight.c
+@@ -465,7 +465,7 @@
+ 	return irled_drive(st, bank940, on, true);
+ }
+ 
+-static void ric_set_gpio(ric_state_t *st, ric_mode_t mode)
++void ric_apply_optics(ric_state_t *st, ric_mode_t mode)
+ {
+ 	ric_config_t *c = &st->settings;
+ 	bool night = mode == RIC_MODE_NIGHT;
+@@ -525,7 +525,7 @@
+ void ric_force_mode(ric_state_t *st, ric_mode_t mode)
+ {
+ 	if (mode == st->current_mode) {
+-		ric_set_gpio(st, mode);
++		ric_apply_optics(st, mode);
+ 		ric_set_isp_mode(mode);
+ 		ric_apply_night_fps(st, mode);
+ 		return;
+@@ -656,7 +656,13 @@
+ 		st->ir_level_idx = 0;
+ 		st->ir_step_run = 0;
+ 	}
+-	ric_set_gpio(st, mode);
++	ric_apply_optics(st, mode);
++	ric_commit_mode(st, mode);
++}
++
++/* The optics may already be in position when the video daemon starts. */
++void ric_commit_mode(ric_state_t *st, ric_mode_t mode)
++{
+ 	ric_set_isp_mode(mode);
+ 	ric_apply_night_fps(st, mode);
+ 	RSS_INFO("switched to %s mode", mode == RIC_MODE_NIGHT ? "NIGHT" : "DAY");
+diff --git a/ric/ric_main.c b/ric/ric_main.c
+--- a/ric/ric_main.c
++++ b/ric/ric_main.c
+@@ -683,6 +683,21 @@
+ 	return rss_ctrl_resp_error(resp_buf, resp_buf_size, "unknown command");
+ }
+ 
++static void wait_for_rvd(ric_state_t *st)
++{
++	/* Wait for RVD control socket to be available */
++	RSS_DEBUG("waiting for RVD...");
++	for (int i = 0; i < 100 && *st->running; i++) {
++		char resp[256];
++		if (rss_ctrl_cmd(RSS_RUN_DIR "/rvd.sock", "get-exposure", resp, sizeof(resp),
++				 1000) >= 0) {
++			RSS_INFO("RVD ready (%s)", resp);
++			return;
++		}
++		usleep(500000);
++	}
++}
++
+ /* ── Entry point ── */
+ 
+ int main(int argc, char **argv)
+@@ -724,17 +739,12 @@
+ 			 "(set ircut.ir940 = false to override)");
+ 	}
+ 
+-	/* Wait for RVD control socket to be available */
+-	RSS_DEBUG("waiting for RVD...");
+-	for (int i = 0; i < 100 && *st.running; i++) {
+-		char resp[256];
+-		if (rss_ctrl_cmd(RSS_RUN_DIR "/rvd.sock", "get-exposure", resp, sizeof(resp),
+-				 1000) >= 0) {
+-			RSS_INFO("RVD ready (%s)", resp);
+-			break;
+-		}
+-		usleep(500000);
+-	}
++	const char *prepare_env = getenv("RSS_RIC_PREPARE_OPTICS");
++	bool prepare_optics = prepare_env && strcmp(prepare_env, "1") == 0;
++	if (!prepare_optics)
++		wait_for_rvd(&st);
++	if (!*st.running)
++		goto cleanup;
+ 
+ 	/* Init GPIOs */
+ 	ric_gpio_init(&st);
+@@ -772,7 +782,27 @@
+ 			initial_mode = RIC_MODE_NIGHT;
+ 	}
+ 	st.current_mode = RIC_MODE_UNSET;
+-	ric_set_mode(&st, initial_mode);
++	if (prepare_optics) {
++		/* S31raptor waits here before starting the video daemon. The filter
++		 * pulse has finished and enabled lamps are set when we signal it. */
++		ric_apply_optics(&st, initial_mode);
++		FILE *ready = fopen(RSS_RUN_DIR "/ric.optics-ready", "w");
++		if (ready)
++			fclose(ready);
++		else
++			RSS_WARN("could not signal optics readiness: %s", strerror(errno));
++		wait_for_rvd(&st);
++		if (!*st.running) {
++			if (st.settings.ir850_enabled)
++				ric_irled_drive(&st, false, false);
++			if (st.settings.ir940_enabled)
++				ric_irled_drive(&st, true, false);
++			goto cleanup;
++		}
++		ric_commit_mode(&st, initial_mode);
++	} else {
++		ric_set_mode(&st, initial_mode);
++	}
+ 
+ 	/* Control socket */
+ 	rss_mkdir_p(RSS_RUN_DIR);
+diff --git a/config/S31raptor b/config/S31raptor
+--- a/config/S31raptor
++++ b/config/S31raptor
+@@ -169,11 +169,35 @@
+ 	[ "$1" = rad ] && [ -f /usr/lib/libimp-nodbg.so ] && echo LD_PRELOAD=/usr/lib/libimp-nodbg.so
+ }
+ 
++start_ric_before_video() {
++	[ "$RAPTOR_RIC_BEFORE_VIDEO" = 1 ] && [ -x /usr/bin/ric ] && daemon_enabled ric ||
++		return 1
++	pidof ric >/dev/null && return 0
++
++	local ready="$RUNDIR/ric.optics-ready" i=0
++	rm -f "$ready"
++	env RSS_RIC_PREPARE_OPTICS=1 start-stop-daemon -S -b -x /usr/bin/ric -- -c "$CONF" ||
++		return 1
++	while [ ! -e "$ready" ] && [ "$i" -lt 50 ]; do
++		usleep 100000
++		i=$((i + 1))
++	done
++	if [ -e "$ready" ]; then
++		printf "  ric  optics ready\n"
++	else
++		printf "  ric  optics wait timed out; starting video\n"
++	fi
++	rm -f "$ready"
++}
++
+ start() {
+ 	echo "Starting Raptor Streaming System..."
+ 	mkdir -p "$RUNDIR"
+ 
+-	# RVD must start first -- it creates SHM rings
++	local ric_started=0
++	start_ric_before_video && ric_started=1
++
++	# RVD creates SHM rings before their consumers start.
+ 	start-stop-daemon -S -b -x /usr/bin/rvd -- -c "$CONF"
+ 	printf "  %-4s started\n" "rvd"
+ 
+@@ -188,6 +212,7 @@
+ 
+ 	if [ ! -e "$SHMDIR/rss_ring_main" ]; then
+ 		printf "  rvd  FAILED (no ring after %ss)\n" "$ring_timeout"
++		[ "$ric_started" = 0 ] || stop_daemon ric
+ 		exit 1
+ 	fi
+ 
+@@ -201,7 +226,9 @@
+ 	start_daemon rsd
+ 	start_daemon rsd-555
+ 	start_daemon rhd
+-	start_daemon ric
++	if [ "$ric_started" = 0 ] || ! pidof ric >/dev/null; then
++		start_daemon ric
++	fi
+ 	start_daemon rmr
+ 	start_daemon rmd
+ 	start_daemon rwd

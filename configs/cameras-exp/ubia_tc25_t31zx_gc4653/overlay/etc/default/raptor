@@ -1,5 +1,7 @@
 # Give the GC4653 pipeline time to create the main ring during startup.
 RAPTOR_RING_TIMEOUT=15
+# Position the filter and set the lamp before the GC4653 starts streaming.
+RAPTOR_RIC_BEFORE_VIDEO=1
 # Stock AUX0 startup exposure table, supplied by the local firmware overlay.
 RSS_T31_STARTUP_AE_TABLE=/usr/share/sensor/tc25-startup-ae.bin
 # Apply the recovered GC4653 exposure and gain before the first frame.

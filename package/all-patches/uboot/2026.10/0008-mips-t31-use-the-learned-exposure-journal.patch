@@ -1,0 +1,151 @@
+Subject: [PATCH] mips: t31: use the learned exposure journal at startup
+
+Some T31 cameras save a learned AUX0-to-exposure table in a 64 KiB
+flash journal. Use the newest complete record when the board supplies
+its offset and the tag enables auto-learning. Respect the recorded
+sampling window and retain the normal tag fallback if no value is usable.
+
+The TC25 stock dump confirms the slot markers and fields. At 110 mV
+and 1759 mV the stock loader seeds the ISP firmware with 747 and 1585.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/arch/mips/mach-xburst/Kconfig b/arch/mips/mach-xburst/Kconfig
+--- a/arch/mips/mach-xburst/Kconfig
++++ b/arch/mips/mach-xburst/Kconfig
+@@ -345,6 +345,16 @@
+ 	select SPL_REGMAP
+ 	default y
+ 
++config XBURST_ZRT_T31_AE_OFFSET
++	hex "T31 learned exposure journal flash offset"
++	depends on XBURST_ZRT_FAST_START && SOC_T31
++	default 0x0
++	help
++	  Offset of the board's 64 KiB AUTO/AEND learned exposure journal,
++	  if it is present in the flash layout. For tags with ae_auto_learn=1,
++	  the latest complete record seeds exposure for the first sensor.
++	  With zero offset or no usable entry, use the normal tag table.
++
+ config CMD_ZRT
+ 	bool "zrt command"
+ 	depends on XBURST_ZRT
+diff --git a/arch/mips/mach-xburst/zrt-start.c b/arch/mips/mach-xburst/zrt-start.c
+--- a/arch/mips/mach-xburst/zrt-start.c
++++ b/arch/mips/mach-xburst/zrt-start.c
+@@ -26,10 +26,12 @@
+ #include <vsprintf.h>
+ #include <asm/gpio.h>
+ #include <asm/io.h>
++#include <asm/unaligned.h>
+ #include <dm/device_compat.h>
+ #include <linux/bitops.h>
+ #include <linux/delay.h>
+ #include <linux/kernel.h>
++#include <linux/math64.h>
+ #include <linux/sizes.h>
+ #include <linux/string.h>
+ #include <linux/time.h>
+@@ -522,6 +524,76 @@
+ 	return 0;
+ }
+ 
++#if defined(CONFIG_XBURST_ZRT_T31_AE_OFFSET) && CONFIG_XBURST_ZRT_T31_AE_OFFSET
++#define ZRT_AE_RECORD_SIZE	SZ_2K
++#define ZRT_AE_RECORD_COUNT	(SZ_64K / ZRT_AE_RECORD_SIZE)
++#define ZRT_AE_TABLE_OFFSET	0x6c
++#define ZRT_AE_TABLE_SIZE	(ZRT_AE_RECORD_SIZE - ZRT_AE_TABLE_OFFSET)
++#define ZRT_AE_ENTRY_COUNT	(ZRT_AE_TABLE_SIZE / sizeof(__le32))
++#define ZRT_AE_STEP_MV		10
++
++static u32 zrt_t31_learned_ev(u32 mv)
++{
++	u8 header[ZRT_AE_TABLE_OFFSET] __aligned(4);
++	const u32 base = CONFIG_XBURST_ZRT_T31_AE_OFFSET;
++	u32 entry = min_t(u32, mv / ZRT_AE_STEP_MV, ZRT_AE_ENTRY_COUNT - 1);
++	u32 best_seq = 0, best_offset = 0, radius = 0;
++	__le32 values[ZRT_AE_ENTRY_COUNT] __aligned(4);
++	u32 lowest = U32_MAX, highest = 0, usable = 0;
++	u32 first, count, i;
++	u64 sum = 0;
++
++	for (i = 0; i < ZRT_AE_RECORD_COUNT; i++) {
++		u32 offset = base + i * ZRT_AE_RECORD_SIZE;
++		s32 sequence;
++
++		if (zrt_flash_read(offset, sizeof(header), header))
++			return 0;
++		if (memcmp(header, "AUTO", 4) || memcmp(header + 0x68, "AEND", 4) ||
++		    get_unaligned_le32(header + 0x08) != ZRT_AE_STEP_MV ||
++		    get_unaligned_le32(header + 0x0c) != ZRT_AE_RECORD_SIZE ||
++		    get_unaligned_le32(header + 0x1c) != ZRT_AE_TABLE_SIZE)
++			continue;
++		sequence = get_unaligned_le32(header + 0x28);
++		if (sequence <= 0 || (u32)sequence < best_seq)
++			continue;
++		best_seq = sequence;
++		best_offset = offset;
++		radius = min_t(u32, get_unaligned_le32(header + 0x10), ZRT_AE_ENTRY_COUNT - 1);
++	}
++
++	first = entry > radius ? entry - radius : 0;
++	count = min_t(u32, entry + radius, ZRT_AE_ENTRY_COUNT - 1) - first + 1;
++	if (!best_seq || zrt_flash_read(best_offset + ZRT_AE_TABLE_OFFSET +
++					first * sizeof(values[0]),
++					count * sizeof(values[0]), values))
++		return 0;
++
++	for (i = 0; i < count; i++) {
++		u32 value = le32_to_cpu(values[i]);
++
++		if (!value || value == U32_MAX)
++			continue;
++		sum += value;
++		lowest = min(lowest, value);
++		highest = max(highest, value);
++		usable++;
++	}
++	if (!usable)
++		return 0;
++	if (usable >= 3) {
++		sum -= (u64)lowest + highest;
++		usable -= 2;
++	}
++	return div_u64(sum, usable);
++}
++#else
++static inline u32 zrt_t31_learned_ev(u32 mv)
++{
++	return 0;
++}
++#endif
++
+ static bool zrt_env_is(const char *env, const char *key, const char *val)
+ {
+ 	const char *p = strstr(env, key);
+@@ -667,7 +739,7 @@
+ 	const struct zrt_blob *fw, *setting;
+ 	struct zrt_light light;
+ 	void *param, *state;
+-	bool night, white;
++	bool night, white, learn;
+ 	u32 setting_max;
+ 	u32 mv, ev;
+ 	int i, ret;
+@@ -753,11 +825,14 @@
+ 	 * puts the third sensor's into the second one's block, where the
+ 	 * kernel does not look for it.)
+ 	 */
++	learn = !zrt->soc->t23 && zrt_env_uint(tag->env, "ae_auto_learn=", 0) == 1;
+ 	for (i = 0; i < tag->sensors; i++) {
+ 		ae = tag->ae_table[i];
+ 
+-		ev = zrt_start_ev(zrt, ae, mv,
+-				  night && (zrt->soc->t23 || !white));
++		ev = !i && learn ? zrt_t31_learned_ev(mv) : 0;
++		if (!ev)
++			ev = zrt_start_ev(zrt, ae, mv,
++					  night && (zrt->soc->t23 || !white));
+ 		if (white)
+ 			zrt_set_white_light(zrt, &light, ae, night);
+ 		else

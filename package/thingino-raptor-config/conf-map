@@ -49,6 +49,8 @@ str stream0 codec RAPTOR_STREAM0_CODEC
 str stream0 profile RAPTOR_STREAM0_PROFILE
 str stream0 bitrate RAPTOR_STREAM0_BITRATE
 str stream0 max_bitrate RAPTOR_STREAM0_MAX_BITRATE
+str stream0 max_picture_size RAPTOR_STREAM0_MAX_PICTURE_SIZE
+str stream0 rc_options RAPTOR_STREAM0_RC_OPTIONS
 str stream0 rc_mode RAPTOR_STREAM0_RC_MODE
 str stream0 gop RAPTOR_STREAM0_GOP
 str stream0 min_qp RAPTOR_STREAM0_MIN_QP
@@ -68,6 +70,8 @@ str stream1 codec RAPTOR_STREAM1_CODEC
 str stream1 profile RAPTOR_STREAM1_PROFILE
 str stream1 bitrate RAPTOR_STREAM1_BITRATE
 str stream1 max_bitrate RAPTOR_STREAM1_MAX_BITRATE
+str stream1 max_picture_size RAPTOR_STREAM1_MAX_PICTURE_SIZE
+str stream1 rc_options RAPTOR_STREAM1_RC_OPTIONS
 str stream1 rc_mode RAPTOR_STREAM1_RC_MODE
 str stream1 gop RAPTOR_STREAM1_GOP
 str stream1 min_qp RAPTOR_STREAM1_MIN_QP

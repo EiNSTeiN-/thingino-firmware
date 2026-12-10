@@ -1,0 +1,84 @@
+From: Francois Chagnon <fc@francoischagnon.net>
+Subject: Allow a maximum picture size when creating an encoder
+
+The Ingenic rate control struct has an independent picture size ceiling.
+Keep the existing target-derived ceiling when no override is supplied.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+---
+--- a/include/raptor_hal.h
++++ b/include/raptor_hal.h
+@@ -191,6 +191,7 @@
+ 
+     /* RC options bitmask (T31/T40/T41; RSS_RC_OPT_*) */
+     uint32_t rc_options;
++    uint32_t max_picture_size_kbits; /* T31/T40/T41; 0 = automatic */
+ 
+     /* Buffer size hint; 0 = SDK default */
+     uint32_t buf_size;
+--- a/src/hal_encoder.c
++++ b/src/hal_encoder.c
+@@ -607,6 +607,9 @@
+      * compressed down to hold the target instead of overshooting. */
+     {
+         int32_t br_kbps = cfg->bitrate / 1000;
++        uint32_t picture_kbits = cfg->max_picture_size_kbits;
++        if (picture_kbits == 0)
++            picture_kbits = br_kbps;
+         int16_t cbr_min = (cfg->min_qp >= 0) ? (int16_t)cfg->min_qp : 15;
+         int16_t cbr_max = (cfg->max_qp >= 0) ? (int16_t)cfg->max_qp : 51;
+         int16_t vbr_min = (cfg->min_qp >= 0) ? (int16_t)cfg->min_qp : 20;
+@@ -620,19 +623,19 @@
+                 chnAttr.rcAttr.attrRcMode.attrCbr.iIPDelta = cfg->ip_delta;
+             if (cfg->pb_delta >= 0)
+                 chnAttr.rcAttr.attrRcMode.attrCbr.iPBDelta = cfg->pb_delta;
+-            if (cfg->bitrate > 0) {
++            if (cfg->bitrate > 0)
+                 chnAttr.rcAttr.attrRcMode.attrCbr.uTargetBitRate = br_kbps;
+-                chnAttr.rcAttr.attrRcMode.attrCbr.uMaxPictureSize = br_kbps;
+-            }
++            if (cfg->bitrate > 0 || cfg->max_picture_size_kbits > 0)
++                chnAttr.rcAttr.attrRcMode.attrCbr.uMaxPictureSize = picture_kbits;
+             break;
+ 
+         case IMP_ENC_RC_MODE_VBR:
+             chnAttr.rcAttr.attrRcMode.attrVbr.iMinQP = vbr_min;
+             chnAttr.rcAttr.attrRcMode.attrVbr.iMaxQP = vbr_max;
+-            if (cfg->bitrate > 0) {
++            if (cfg->bitrate > 0)
+                 chnAttr.rcAttr.attrRcMode.attrVbr.uTargetBitRate = br_kbps;
+-                chnAttr.rcAttr.attrRcMode.attrVbr.uMaxPictureSize = br_kbps;
+-            }
++            if (cfg->bitrate > 0 || cfg->max_picture_size_kbits > 0)
++                chnAttr.rcAttr.attrRcMode.attrVbr.uMaxPictureSize = picture_kbits;
+             if (cfg->max_bitrate > 0)
+                 chnAttr.rcAttr.attrRcMode.attrVbr.uMaxBitRate = cfg->max_bitrate / 1000;
+             if (cfg->ip_delta >= 0)
+@@ -644,10 +647,10 @@
+         case IMP_ENC_RC_MODE_CAPPED_VBR:
+             chnAttr.rcAttr.attrRcMode.attrCappedVbr.iMinQP = vbr_min;
+             chnAttr.rcAttr.attrRcMode.attrCappedVbr.iMaxQP = vbr_max;
+-            if (cfg->bitrate > 0) {
++            if (cfg->bitrate > 0)
+                 chnAttr.rcAttr.attrRcMode.attrCappedVbr.uTargetBitRate = br_kbps;
+-                chnAttr.rcAttr.attrRcMode.attrCappedVbr.uMaxPictureSize = br_kbps;
+-            }
++            if (cfg->bitrate > 0 || cfg->max_picture_size_kbits > 0)
++                chnAttr.rcAttr.attrRcMode.attrCappedVbr.uMaxPictureSize = picture_kbits;
+             if (cfg->max_bitrate > 0)
+                 chnAttr.rcAttr.attrRcMode.attrCappedVbr.uMaxBitRate = cfg->max_bitrate / 1000;
+             if (cfg->ip_delta >= 0)
+@@ -661,10 +664,10 @@
+         case IMP_ENC_RC_MODE_CAPPED_QUALITY:
+             chnAttr.rcAttr.attrRcMode.attrCappedQuality.iMinQP = vbr_min;
+             chnAttr.rcAttr.attrRcMode.attrCappedQuality.iMaxQP = vbr_max;
+-            if (cfg->bitrate > 0) {
++            if (cfg->bitrate > 0)
+                 chnAttr.rcAttr.attrRcMode.attrCappedQuality.uTargetBitRate = br_kbps;
+-                chnAttr.rcAttr.attrRcMode.attrCappedQuality.uMaxPictureSize = br_kbps;
+-            }
++            if (cfg->bitrate > 0 || cfg->max_picture_size_kbits > 0)
++                chnAttr.rcAttr.attrRcMode.attrCappedQuality.uMaxPictureSize = picture_kbits;
+             if (cfg->max_bitrate > 0)
+                 chnAttr.rcAttr.attrRcMode.attrCappedQuality.uMaxBitRate = cfg->max_bitrate / 1000;
+             if (cfg->ip_delta >= 0)

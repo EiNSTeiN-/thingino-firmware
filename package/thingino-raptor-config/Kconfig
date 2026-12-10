@@ -307,6 +307,16 @@ config RAPTOR_STREAM0_MAX_BITRATE
 	string "max_bitrate (0=auto, default 0)"
 	default ""
 
+config RAPTOR_STREAM0_MAX_PICTURE_SIZE
+	string "max_picture_size (kbit, 0=auto)"
+	depends on RAPTOR_ENV_SOC_FAMILY = "t31" || RAPTOR_ENV_SOC_FAMILY = "t40" || RAPTOR_ENV_SOC_FAMILY = "t41"
+	default ""
+
+config RAPTOR_STREAM0_RC_OPTIONS
+	string "rc_options (encoder creation bitmask, 0=SDK default)"
+	depends on RAPTOR_ENV_SOC_FAMILY = "t31" || RAPTOR_ENV_SOC_FAMILY = "t40" || RAPTOR_ENV_SOC_FAMILY = "t41"
+	default ""
+
 config RAPTOR_STREAM0_RC_MODE
 	string "rc_mode (cbr/vbr/capped_vbr/capped_quality/fixqp, default cbr)"
 	default ""
@@ -429,6 +439,16 @@ config RAPTOR_STREAM1_BITRATE
 
 config RAPTOR_STREAM1_MAX_BITRATE
 	string "max_bitrate (0=auto, default 0)"
+	default ""
+
+config RAPTOR_STREAM1_MAX_PICTURE_SIZE
+	string "max_picture_size (kbit, 0=auto)"
+	depends on RAPTOR_ENV_SOC_FAMILY = "t31" || RAPTOR_ENV_SOC_FAMILY = "t40" || RAPTOR_ENV_SOC_FAMILY = "t41"
+	default ""
+
+config RAPTOR_STREAM1_RC_OPTIONS
+	string "rc_options (encoder creation bitmask, 0=SDK default)"
+	depends on RAPTOR_ENV_SOC_FAMILY = "t31" || RAPTOR_ENV_SOC_FAMILY = "t40" || RAPTOR_ENV_SOC_FAMILY = "t41"
 	default ""
 
 config RAPTOR_STREAM1_RC_MODE

@@ -1,0 +1,36 @@
+From: Francois Chagnon <fc@francoischagnon.net>
+Subject: Load stream-specific encoder flags and picture size limits
+
+Pass per-stream rate control flags and the maximum picture size to the
+HAL whenever RVD creates a stream. Missing limits retain auto settings.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+---
+--- a/rvd/rvd_pipeline.c
++++ b/rvd/rvd_pipeline.c
+@@ -761,10 +761,12 @@
+ 	s->nr_vbs_auto = (s->fs_cfg.nr_vbs <= 0);
+ 	if (s->nr_vbs_auto)
+ 		s->fs_cfg.nr_vbs = 2;
+ 
+ 	/* Encoder config */
++	int rc_options = rss_config_get_int(cfg, section, "rc_options", 0);
++	int max_picture_size = rss_config_get_int(cfg, section, "max_picture_size", 0);
+ 	s->enc_cfg = (rss_video_config_t){
+ 		.codec = parse_codec(rss_config_get_str(cfg, section, "codec", "h264")),
+ 		.width = w,
+ 		.height = h,
+ 		.profile = rss_config_get_int(cfg, section, "profile", 2),
+@@ -778,10 +780,12 @@
+ 		.min_qp = rss_config_get_int(cfg, section, "min_qp", -1),
+ 		.max_qp = rss_config_get_int(cfg, section, "max_qp", -1),
+ 		.ip_delta = rss_config_get_int(cfg, section, "ip_delta", -1),
+ 		.pb_delta = rss_config_get_int(cfg, section, "pb_delta", -1),
+ 		.max_psnr = rss_config_get_int(cfg, section, "max_psnr", 0),
++		.rc_options = rc_options > 0 ? (uint32_t)rc_options : 0,
++		.max_picture_size_kbits = max_picture_size > 0 ? (uint32_t)max_picture_size : 0,
+ 	};
+ }
+ 
+ static int read_procfs_int(const char *path, int base, int def)
+ {

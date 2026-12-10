@@ -1,0 +1,55 @@
+Subject: [PATCH] t31: tc25: use the stock IS25LP128 NOR profile
+
+The stock TC25 kernel lists two profiles for JEDEC 0x9d6018. Its
+first match uses 32 KiB block erases and 0xeb quad I/O reads. Apply
+that geometry and read mode when building for the TC25.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/arch/mips/xburst/soc-t31/Kconfig b/arch/mips/xburst/soc-t31/Kconfig
+--- a/arch/mips/xburst/soc-t31/Kconfig
++++ b/arch/mips/xburst/soc-t31/Kconfig
+@@ -39,6 +39,13 @@ config T31_TC25_PAD_CONFIG
+ 	  Apply the TC25 electrical settings for the MMC0 and SDIO pad
+ 	  groups and the board's GPIO pull table.
+ 
++config T31_TC25_IS25LP128
++	bool "Use the TC25 IS25LP128 NOR parameters"
++	depends on SOC_T31 && SPI_QUAD
++	help
++	  Use 32 KiB erase blocks and the 0xeb quad I/O read command for
++	  JEDEC ID 0x9d6018, matching the stock TC25 kernel's first entry.
++
+ config T31_TC25_ISP_HANDOFF
+ 	tristate "Receive the TC25 stock ISP startup state"
+ 	depends on T31_TC25_PAD_CONFIG && m
+diff --git a/arch/mips/xburst/common/spi_bus.c b/arch/mips/xburst/common/spi_bus.c
+--- a/arch/mips/xburst/common/spi_bus.c
++++ b/arch/mips/xburst/common/spi_bus.c
+@@ -718,9 +718,13 @@ struct spi_nor_platform_data spi_nor_pdata[] = {
+ 		.name = "IS25LP128F",
+ 		.pagesize = SIZE_256B,
+ 		.sectorsize = SIZE_4KB,
+ 		.chipsize = SIZE_16MB,
++#ifdef CONFIG_T31_TC25_IS25LP128
++		.erasesize = SIZE_32KB,
++#else
+ 		.erasesize = SIZE_64KB,
++#endif
+ 		.id = 0x9d6018,
+ 
+ 		.block_info = flash_block_info,
+ 		.num_block_info = ARRAY_SIZE(flash_block_info),
+@@ -732,8 +736,12 @@ struct spi_nor_platform_data spi_nor_pdata[] = {
+ 
+ 		.st_regnum = 3,
+ #ifdef CONFIG_SPI_QUAD
++#ifdef CONFIG_T31_TC25_IS25LP128
++		.quad_mode = &flash_quad_mode[1],
++#else
+ 		.quad_mode = &flash_quad_mode[3],
++#endif
+ #endif
+ 	},
+ 	{
+ 		.name = "FM25W128",

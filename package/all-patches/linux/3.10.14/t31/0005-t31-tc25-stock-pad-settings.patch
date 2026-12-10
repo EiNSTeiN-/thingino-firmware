@@ -3,6 +3,8 @@ Subject: [PATCH] MIPS: T31: apply the TC25 pad electrical settings
 Use the drive strength and pull tables recovered from the stock TC25
 kernel. Configure MMC0 at 12 mA, the SDIO pad group at 8 mA and the
 board-specific pulls without changing muxes or GPIO directions.
+Disable the internal pulls on I2C0 SDA and SCL as the stock SPL does
+before its first sensor transfer.
 
 Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
 
@@ -26,7 +28,7 @@ diff --git a/arch/mips/xburst/soc-t31/Kconfig b/arch/mips/xburst/soc-t31/Kconfig
 diff --git a/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c b/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c
 --- a/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c
 +++ b/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c
-@@ -14,19 +14,37 @@
+@@ -14,19 +14,39 @@
  } gpio_drive_strength_table_t;
  
  static gpio_pull_table_t soc_gpio_pull_table[] = {
@@ -36,6 +38,8 @@ diff --git a/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c b/arc
 +	{ GPIO_PB(27), GPIO_PULL_UP },
 +	{ GPIO_PB(30), GPIO_PULL_DOWN },
 +	{ GPIO_PA(11), GPIO_PULL_UP },
++	{ GPIO_PA(12), GPIO_PULL_HIZ },
++	{ GPIO_PA(13), GPIO_PULL_HIZ },
 +	{ GPIO_PA(7), GPIO_PULL_UP },
 +	{ GPIO_PB(24), GPIO_PULL_UP },
 +	{ GPIO_PB(19), GPIO_PULL_UP },

@@ -1,0 +1,83 @@
+Subject: [PATCH] mips: t31: use the TC25 stock boot pad drive sequence
+
+The TC25 stock loader writes 0x0aaa to 0xb0011134 immediately after
+flushing the SFC FIFO. This sets the upper drive-strength bit of
+PB0-PB5. A cold boot trace shows no other bootloader drive writes.
+Select this behavior in the TC25 profile and skip the generic T31
+PA and PB drive initialization in both XPL entry paths.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/arch/mips/mach-xburst/t31/Kconfig b/arch/mips/mach-xburst/t31/Kconfig
+--- a/arch/mips/mach-xburst/t31/Kconfig
++++ b/arch/mips/mach-xburst/t31/Kconfig
+@@ -39,8 +39,16 @@
+ 	help
+ 	  Drive GPIO62 high before TPL configures the SFC for the NOR load.
+ 	  The UbiA TC25 stock loader initializes this pad in the first stage.
+ 
++config T31_TC25_BOOT_PAD_CONFIG
++	bool "Match the stock TC25 bootloader pad drive settings"
++	depends on TPL && !SPL_MMC && !SPL_XBURST1_SFC_NAND_BOOT
++	depends on !SPL_T31_USB_BOOT
++	help
++	  Use the TC25 stock NOR loader drive-strength write for PB0-PB5.
++	  Leave the other drive fields at their ROM or reset values.
++
+ config SYS_SOC
+ 	default "t31"
+ 
+ config SYS_DCACHE_SIZE
+diff --git a/arch/mips/mach-xburst/start.S b/arch/mips/mach-xburst/start.S
+--- a/arch/mips/mach-xburst/start.S
++++ b/arch/mips/mach-xburst/start.S
+@@ -184,8 +184,9 @@
+ 	la	t8, 0xaaaaaaaa
+ 	la	t9, 0xb0011144
+ 	sw	t8, 0(t9)
+ #elif defined(CONFIG_SOC_T31)
++#ifndef CONFIG_T31_TC25_BOOT_PAD_CONFIG
+ 	/*
+ 	 * T31 pad drive strength - faithful to vendor t31/start.S.
+ 	 * PA: clear both halves, then 4 mA everywhere.
+ 	 */
+@@ -230,8 +231,9 @@
+ 	la	t8, 0x55555555
+ 	la	t9, 0xb0011144
+ 	sw	t8, 0(t9)
+ #endif
++#endif /* !CONFIG_T31_TC25_BOOT_PAD_CONFIG */
+ #else
+ 	/*
+ 	 * T10/T20/T21/T30/T33: the vendor SPLs do no pad
+ 	 * drive-strength setup; pads run at silicon reset defaults.
+diff --git a/arch/mips/mach-xburst/t31/sfc.c b/arch/mips/mach-xburst/t31/sfc.c
+--- a/arch/mips/mach-xburst/t31/sfc.c
++++ b/arch/mips/mach-xburst/t31/sfc.c
+@@ -39,8 +39,11 @@
+ #define SSI_CGU_CE	28
+ #define SSI_CGU_BUSY	27
+ #define SSI_CGU_STOP	26
+ 
++#define T31_GPIO_PB_DRIVE_LOW_SET	(GPIO_BASE + 0x1134)
++#define TC25_MSC0_DRIVE_SET		0x0aaa
++
+ /*
+  * MPLL = 1200 MHz (same MPLL the DDR clock uses). The SFC read clock is
+  * kept conservative at 40 MHz: the SPL-side load is small, the DM SFC
+  * driver reads at this rate, and U-Boot proper re-rates for its own
+@@ -215,8 +218,14 @@
+ 
+ 	jz_sfc_writel(STOP, SFC_TRIG);
+ 	jz_sfc_writel(FLUSH, SFC_TRIG);
+ 
++	/* Stock TC25 sets the upper bit of each PB0-PB5 drive field
++	 * after the FIFO flush, preserving each field's lower bit.
++	 */
++	if (IS_ENABLED(CONFIG_TPL_BUILD) && IS_ENABLED(CONFIG_T31_TC25_BOOT_PAD_CONFIG))
++		writel(TC25_MSC0_DRIVE_SET, (void __iomem *)T31_GPIO_PB_DRIVE_LOW_SET);
++
+ 	jz_sfc_writel(words * 4, SFC_TRAN_LEN);
+ 	sfc_set_read_reg(CMD_READ, nor_off, 3);
+ 	sfc_read_data(dst, words);
+ }

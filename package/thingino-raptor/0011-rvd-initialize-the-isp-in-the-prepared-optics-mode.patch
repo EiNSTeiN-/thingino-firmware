@@ -1,0 +1,167 @@
+Subject: [PATCH] rvd: initialize the ISP in the prepared optics mode
+
+On boards that prepare the optics before starting video, carry the
+selected day/night state into the ISP before starting the encoder.
+Let ric check the active ISP mode after RVD comes up so it can retry a
+failed request without reapplying a successful one.
+
+diff --git a/ric/ric.h b/ric/ric.h
+--- a/ric/ric.h
++++ b/ric/ric.h
+@@ -323,7 +323,7 @@
+ /* ric_daynight.c */
+ void ric_gpio_init(ric_state_t *st);
+ void ric_apply_optics(ric_state_t *st, ric_mode_t mode);
+-void ric_commit_mode(ric_state_t *st, ric_mode_t mode);
++void ric_commit_mode(ric_state_t *st, ric_mode_t mode, bool apply_isp);
+ void ric_set_mode(ric_state_t *st, ric_mode_t mode);
+ void ric_trigger_rearm(ric_state_t *st);
+ void ric_force_mode(ric_state_t *st, ric_mode_t mode);
+diff --git a/ric/ric_daynight.c b/ric/ric_daynight.c
+--- a/ric/ric_daynight.c
++++ b/ric/ric_daynight.c
+@@ -657,13 +657,14 @@
+ 		st->ir_step_run = 0;
+ 	}
+ 	ric_apply_optics(st, mode);
+-	ric_commit_mode(st, mode);
++	ric_commit_mode(st, mode, true);
+ }
+ 
+ /* The optics may already be in position when the video daemon starts. */
+-void ric_commit_mode(ric_state_t *st, ric_mode_t mode)
+-{
+-	ric_set_isp_mode(mode);
++void ric_commit_mode(ric_state_t *st, ric_mode_t mode, bool apply_isp)
++{
++	if (apply_isp)
++		ric_set_isp_mode(mode);
+ 	ric_apply_night_fps(st, mode);
+ 	RSS_INFO("switched to %s mode", mode == RIC_MODE_NIGHT ? "NIGHT" : "DAY");
+ 
+diff --git a/ric/ric_main.c b/ric/ric_main.c
+--- a/ric/ric_main.c
++++ b/ric/ric_main.c
+@@ -698,6 +698,32 @@
+ 	}
+ }
+ 
++static void signal_optics_ready(ric_mode_t mode)
++{
++	const char pending[] = RSS_RUN_DIR "/ric.optics-ready.tmp";
++	const char ready[] = RSS_RUN_DIR "/ric.optics-ready";
++	FILE *file = fopen(pending, "w");
++
++	if (file) {
++		int written = fputs(mode == RIC_MODE_NIGHT ? "night\n" : "day\n", file);
++		if (fclose(file) == 0 && written >= 0 && rename(pending, ready) == 0)
++			return;
++	}
++	RSS_WARN("could not signal optics readiness: %s", strerror(errno));
++	unlink(pending);
++}
++
++static bool isp_mode_matches(ric_mode_t mode)
++{
++	char response[128];
++	char current[8];
++
++	return rss_ctrl_cmd(RSS_RUN_DIR "/rvd.sock", "get-running-mode", response,
++			    sizeof(response), 1000) >= 0 &&
++	       rss_json_get_str(response, "mode", current, sizeof(current)) == 0 &&
++	       strcmp(current, mode == RIC_MODE_NIGHT ? "night" : "day") == 0;
++}
++
+ /* ── Entry point ── */
+ 
+ int main(int argc, char **argv)
+@@ -786,11 +812,7 @@
+ 		/* S31raptor waits here before starting the video daemon. The filter
+ 		 * pulse has finished and enabled lamps are set when we signal it. */
+ 		ric_apply_optics(&st, initial_mode);
+-		FILE *ready = fopen(RSS_RUN_DIR "/ric.optics-ready", "w");
+-		if (ready)
+-			fclose(ready);
+-		else
+-			RSS_WARN("could not signal optics readiness: %s", strerror(errno));
++		signal_optics_ready(initial_mode);
+ 		wait_for_rvd(&st);
+ 		if (!*st.running) {
+ 			if (st.settings.ir850_enabled)
+@@ -799,7 +821,7 @@
+ 				ric_irled_drive(&st, true, false);
+ 			goto cleanup;
+ 		}
+-		ric_commit_mode(&st, initial_mode);
++		ric_commit_mode(&st, initial_mode, !isp_mode_matches(initial_mode));
+ 	} else {
+ 		ric_set_mode(&st, initial_mode);
+ 	}
+diff --git a/rvd/rvd_ctrl.c b/rvd/rvd_ctrl.c
+--- a/rvd/rvd_ctrl.c
++++ b/rvd/rvd_ctrl.c
+@@ -1347,6 +1347,17 @@
+ 		cJSON_AddNumberToObject(r, "ev", (double)exp.ev);
+ 		cJSON_AddNumberToObject(r, "wb_rgain", (double)exp.wb_rgain);
+ 		cJSON_AddNumberToObject(r, "wb_bgain", (double)exp.wb_bgain);
++		return rss_ctrl_resp_json(resp, resp_size, r);
++	}
++
++	if (strcmp(cmd, "get-running-mode") == 0) {
++		rss_isp_mode_t mode;
++		int ret = RSS_HAL_CALL(st->ops, isp_get_running_mode, st->hal_ctx, &mode);
++		if (ret != RSS_OK)
++			return fmt_hal_result(resp, resp_size, ret);
++		cJSON *r = cJSON_CreateObject();
++		cJSON_AddStringToObject(r, "status", "ok");
++		cJSON_AddStringToObject(r, "mode", mode == RSS_ISP_NIGHT ? "night" : "day");
+ 		return rss_ctrl_resp_json(resp, resp_size, r);
+ 	}
+ 
+diff --git a/rvd/rvd_pipeline.c b/rvd/rvd_pipeline.c
+--- a/rvd/rvd_pipeline.c
++++ b/rvd/rvd_pipeline.c
+@@ -466,7 +466,16 @@
+ 	if (backlight != -1)
+ 		RSS_HAL_CALL(st->ops, isp_set_backlight_comp, st->hal_ctx, backlight);
+ 	RSS_HAL_CALL(st->ops, isp_set_defog_strength_adv, st->hal_ctx, &defog);
+-	RSS_HAL_CALL(st->ops, isp_set_running_mode, st->hal_ctx, RSS_ISP_DAY);
++	const char *initial_mode = getenv("RSS_RVD_INITIAL_ISP_MODE");
++	bool night = initial_mode && strcmp(initial_mode, "night") == 0;
++	ret = RSS_HAL_CALL(st->ops, isp_set_running_mode, st->hal_ctx,
++			   night ? RSS_ISP_NIGHT : RSS_ISP_DAY);
++	if (initial_mode && initial_mode[0]) {
++		if (ret == RSS_OK)
++			RSS_INFO("initial ISP mode: %s", night ? "night" : "day");
++		else
++			RSS_WARN("initial ISP mode request failed: %d", ret);
++	}
+ 	ret = RSS_HAL_CALL(st->ops, isp_set_bypass, st->hal_ctx, 1);
+ 	RSS_HAL_CALL(st->ops, isp_set_antiflicker, st->hal_ctx, antiflicker);
+ 	RSS_HAL_CALL(st->ops, isp_set_hflip, st->hal_ctx, hflip);
+diff --git a/config/S31raptor b/config/S31raptor
+--- a/config/S31raptor
++++ b/config/S31raptor
+@@ -183,6 +183,7 @@
+ 		i=$((i + 1))
+ 	done
+ 	if [ -e "$ready" ]; then
++		read -r ric_startup_mode < "$ready"
+ 		printf "  ric  optics ready\n"
+ 	else
+ 		printf "  ric  optics wait timed out; starting video\n"
+@@ -194,11 +195,12 @@
+ 	echo "Starting Raptor Streaming System..."
+ 	mkdir -p "$RUNDIR"
+ 
+-	local ric_started=0
++	local ric_started=0 ric_startup_mode=
+ 	start_ric_before_video && ric_started=1
+ 
+ 	# RVD creates SHM rings before their consumers start.
+-	start-stop-daemon -S -b -x /usr/bin/rvd -- -c "$CONF"
++	RSS_RVD_INITIAL_ISP_MODE="$ric_startup_mode" \
++		start-stop-daemon -S -b -x /usr/bin/rvd -- -c "$CONF"
+ 	printf "  %-4s started\n" "rvd"
+ 
+ 	# Wait for the main ring before starting its consumers.

@@ -1,0 +1,52 @@
+Subject: [PATCH] Configure the stock TC25 PersonDet profile
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+--- a/include/raptor_hal.h
++++ b/include/raptor_hal.h
+@@ -322,6 +322,7 @@
+     int sensitivity;     /* 0-5 (default 4) */
+     int det_distance;    /* 0-4: 6m/8m/10m/11m/13m (default 2) */
+     bool motion_trigger; /* enable motion-triggered detection */
++    bool tc25;           /* use TC25's stock 640x360 profile */
+ } rss_ivs_persondet_param_t;
+ 
+ /* How the frame is fitted to the model input (model.conf `preprocess`) */
+--- a/src/hal_ivs.c
++++ b/src/hal_ivs.c
+@@ -69,6 +69,7 @@
+     bool enable_perm;
+     persondet_perm_t perms[IVS_PERSONDET_PERM_MAX_ROI];
+     int permcnt;
++    float tc25_threshold;
+ } persondet_param_input_t;
+ 
+ typedef struct {
+@@ -399,6 +400,27 @@
+     pp.permcnt = 0;
+     pp.ptime = false;
+ 
++#ifdef PLATFORM_T31
++    if (rp->tc25) {
++        if (rp->width != 640 || rp->height != 360)
++            return NULL;
++        /* TC25's stock sample_ivs_persondet_start fills both point lists.
++         * The classifier's perimeter alarm and motion trigger remain off. */
++        static IVSPoint left[] = {{0, 0}, {140, 0}, {280, 0}, {0, 340}, {140, 340}, {280, 340}};
++        static IVSPoint right[] = {{321, 0}, {461, 0}, {601, 0}, {321, 340}, {461, 340}};
++        pp.skip_num = 3;
++        pp.sense = 5;
++        pp.detdist = 2;
++        pp.enable_move = false;
++        pp.perms[0] = (persondet_perm_t){.p = left, .pcnt = 6};
++        pp.perms[1] = (persondet_perm_t){.p = right, .pcnt = 5};
++        pp.permcnt = 2;
++        pp.tc25_threshold = 1.5f;
++        _Static_assert(offsetof(persondet_param_input_t, tc25_threshold) == 116,
++                       "TC25 PersonDet input layout");
++    }
++#endif
++
+     HAL_LOG_INFO("IVS persondet param: %dx%d, sense=%d, detdist=%d, skip=%d, move_trig=%d",
+                  pp.frameInfo.width, pp.frameInfo.height, pp.sense, pp.detdist, pp.skip_num,
+                  pp.enable_move);

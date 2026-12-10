@@ -2017,6 +2017,22 @@ config RAPTOR_MOTION_ALGORITHM
 	string "algorithm (move/base_move/persondet/yolo/tc25, default move)"
 	default ""
 
+choice
+	prompt "tc25_persondet (run PersonDet alongside TC25 pixel motion, default false)"
+	default RAPTOR_MOTION_TC25_PERSONDET_DEFAULT
+	depends on RAPTOR_ENV_IVS_DETECT = "y"
+
+config RAPTOR_MOTION_TC25_PERSONDET_DEFAULT
+	bool "default"
+
+config RAPTOR_MOTION_TC25_PERSONDET_TRUE
+	bool "true"
+
+config RAPTOR_MOTION_TC25_PERSONDET_FALSE
+	bool "false"
+
+endchoice
+
 config RAPTOR_MOTION_SENSITIVITY
 	string "sensitivity (move: 0-4, persondet: 0-5, default 3)"
 	default ""

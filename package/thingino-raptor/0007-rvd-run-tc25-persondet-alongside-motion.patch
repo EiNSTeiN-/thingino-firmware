@@ -1,0 +1,330 @@
+Subject: [PATCH] Run TC25 PersonDet alongside pixel motion
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+--- a/Makefile
++++ b/Makefile
+@@ -187,10 +187,11 @@
+ JZDL_LIBS ?= -ljzdl.m $(LINK_STDCXX)
+ ifeq ($(IVS_DETECT),1)
+ CFLAGS += -DIVS_DETECT
+-LDFLAGS_HAL += $(JZDL_LIBS)
++LDFLAGS_RVD_IVS := $(JZDL_LIBS)
+ ifeq ($(PERSONDET),1)
+ CFLAGS += -DPERSONDET
+-LDFLAGS_HAL += -lpersonDet_inf -ljzdl -Wl,--no-as-needed -lmxu_core -lmxu_imgproc -lmxu_merge -lmxu_video -Wl,--as-needed
++LDFLAGS_RVD_IVS += -Wl,--push-state,--no-as-needed -lpersonDet_inf -ljzdl \
++                   -lmxu_core -lmxu_imgproc -lmxu_merge -lmxu_video -Wl,--pop-state
+ endif
+ endif
+ LDFLAGS     := $(LDFLAGS_SYSROOT) -lpthread -lrt -latomic
+@@ -293,7 +294,7 @@
+ 	$(Q)$(MAKE) -C rvd CC="$(CC)" CFLAGS="$(CFLAGS)" \
+ 		LIBS="$(LIB_HAL_VIDEO) $(LIB_COMMON) $(LIB_IPC) $(RSS_BUILD_LIBS)" \
+ 		LIB_DEPS="$(LIB_HAL_VIDEO_FILE) $(RSS_BUILD_OBJ)" \
+-		LDFLAGS="$(LDFLAGS_HAL)" Q="$(Q)"
++		LDFLAGS="$(LDFLAGS_HAL) $(LDFLAGS_RVD_IVS)" Q="$(Q)"
+ 
+ rsd: $(LIB_IPC_FILE) $(LIB_COMMON_FILE) $(LIB_COMPY_FILE) $(RSS_BUILD_OBJ)
+ 	@echo "  BUILD   rsd"
+--- a/rvd/rvd.h
++++ b/rvd/rvd.h
+@@ -205,6 +205,8 @@
+ 	bool ivs_persondet; /* true = persondet/jzdl algo */
+ 	bool ivs_base_move; /* true = base_move algo (vs move) */
+ 	bool ivs_tc25_motion;
++	void *ivs_tc25_person_handle;
++	atomic_bool ivs_tc25_person_active;
+ 	bool ivs_jzdl;	    /* true = standalone JZDL inference */
+ 	void *jzdl_handle;  /* opaque JZDL context */
+ 	int jzdl_interval_ms; /* [motion] detect_interval_ms, 0 = every frame */
+@@ -213,8 +215,9 @@
+ 	int ivs_roi_count;  /* total ROI count for move detection */
+ 	_Atomic int ivs_person_count;
+ 	rss_ivs_detect_result_t ivs_detections; /* latest persondet results */
++	rss_ivs_detect_result_t ivs_tc25_people;
+ 	int ivs_w, ivs_h; /* the frame detections are in; under ivs_det_lock */
+-	pthread_mutex_t ivs_det_lock;		/* protects ivs_detections */
++	pthread_mutex_t ivs_det_lock;		/* protects both detection lists */
+ 	/* save raw on the JZDL thread's channel: that thread owns the channel's
+ 	 * frame depth, so it copies one frame for the requester (rvd_ivs_grab_raw) */
+ 	rvd_ivs_raw_t ivs_raw;
+--- a/rvd/rvd_ivs.c
++++ b/rvd/rvd_ivs.c
+@@ -59,6 +59,51 @@
+ 
+ #define IVS_GRP 0 /* IVS groups are separate from encoder groups */
+ #define IVS_CHN 2 /* vendor sample uses chn 2 (0,1 used by encoder) */
++#define TC25_PERSON_CHN 3
++
++static void tc25_persondet_start(rvd_state_t *st, int width, int height)
++{
++	if (!st->ops->ivs_create_persondet_interface) {
++		RSS_WARN("IVS: TC25 PersonDet is unavailable in this build");
++		return;
++	}
++	rss_ivs_persondet_param_t params = {.width = width, .height = height, .tc25 = true};
++	void *handle = st->ops->ivs_create_persondet_interface(st->hal_ctx, &params);
++	if (!handle)
++		goto failed;
++	if (RSS_HAL_CALL(st->ops, ivs_create_channel, st->hal_ctx, TC25_PERSON_CHN, handle) != 0)
++		goto destroy_interface;
++	if (RSS_HAL_CALL(st->ops, ivs_register_channel, st->hal_ctx, IVS_GRP, TC25_PERSON_CHN) != 0)
++		goto destroy_channel;
++	if (RSS_HAL_CALL(st->ops, ivs_start, st->hal_ctx, TC25_PERSON_CHN) != 0)
++		goto unregister_channel;
++
++	st->ivs_tc25_person_handle = handle;
++	atomic_store(&st->ivs_tc25_person_active, true);
++	RSS_INFO("IVS: TC25 PersonDet started alongside pixel motion (channel %d)", TC25_PERSON_CHN);
++	return;
++
++unregister_channel:
++	RSS_HAL_CALL(st->ops, ivs_unregister_channel, st->hal_ctx, TC25_PERSON_CHN);
++destroy_channel:
++	RSS_HAL_CALL(st->ops, ivs_destroy_channel, st->hal_ctx, TC25_PERSON_CHN);
++destroy_interface:
++	RSS_HAL_CALL(st->ops, ivs_destroy_persondet_interface, st->hal_ctx, handle);
++failed:
++	RSS_WARN("IVS: TC25 PersonDet failed to start, pixel motion remains active");
++}
++
++static void tc25_persondet_pause(rvd_state_t *st)
++{
++	if (!atomic_exchange(&st->ivs_tc25_person_active, false))
++		return;
++	RSS_HAL_CALL(st->ops, ivs_stop, st->hal_ctx, TC25_PERSON_CHN);
++	pthread_mutex_lock(&st->ivs_det_lock);
++	st->ivs_tc25_people.count = 0;
++	st->ivs_tc25_people.timestamp = 0;
++	atomic_store(&st->ivs_person_count, 0);
++	pthread_mutex_unlock(&st->ivs_det_lock);
++}
+ 
+ /*
+  * Phase A: called before pipeline bind.
+@@ -271,6 +316,8 @@
+ 	atomic_store(&st->ivs_motion, false);
+ 	atomic_store(&st->ivs_motion_ts, 0);
+ 	atomic_store(&st->ivs_person_count, 0);
++	if (st->ivs_tc25_motion && rss_config_get_bool(cfg, "motion", "tc25_persondet", false))
++		tc25_persondet_start(st, w, h);
+ 
+ 	RSS_DEBUG("IVS: %s started on %dx%d (chn=%d, sensitivity=%d, skip=%d)", algo, w, h, IVS_CHN,
+ 		  sensitivity, skip);
+@@ -315,9 +362,17 @@
+ 	}
+ #endif
+ 
++	tc25_persondet_pause(st);
+ 	RSS_HAL_CALL(st->ops, ivs_stop, st->hal_ctx, st->ivs_chn);
+ 	usleep(500000); /* SDK needs delay after StopRecvPic (vendor sample uses sleep(1)) */
+ 
++	if (st->ivs_tc25_person_handle) {
++		RSS_HAL_CALL(st->ops, ivs_unregister_channel, st->hal_ctx, TC25_PERSON_CHN);
++		RSS_HAL_CALL(st->ops, ivs_destroy_channel, st->hal_ctx, TC25_PERSON_CHN);
++		RSS_HAL_CALL(st->ops, ivs_destroy_persondet_interface, st->hal_ctx,
++			     st->ivs_tc25_person_handle);
++		st->ivs_tc25_person_handle = NULL;
++	}
+ 	RSS_HAL_CALL(st->ops, ivs_unregister_channel, st->hal_ctx, st->ivs_chn);
+ 	RSS_HAL_CALL(st->ops, ivs_destroy_channel, st->hal_ctx, st->ivs_chn);
+ 
+@@ -349,6 +404,7 @@
+ {
+ 	if (!atomic_load(&st->ivs_active))
+ 		return;
++	tc25_persondet_pause(st);
+ 	RSS_HAL_CALL(st->ops, ivs_stop, st->hal_ctx, st->ivs_chn);
+ 	RSS_INFO("IVS: paused");
+ }
+@@ -358,6 +414,13 @@
+ 	if (!atomic_load(&st->ivs_active))
+ 		return;
+ 	RSS_HAL_CALL(st->ops, ivs_start, st->hal_ctx, st->ivs_chn);
++	if (st->ivs_tc25_person_handle && st->streams[1].enc_cfg.width == 640 &&
++	    st->streams[1].enc_cfg.height == 360) {
++		int ret = RSS_HAL_CALL(st->ops, ivs_start, st->hal_ctx, TC25_PERSON_CHN);
++		atomic_store(&st->ivs_tc25_person_active, ret == 0);
++		if (ret != 0)
++			RSS_WARN("IVS: TC25 PersonDet resume failed: %d", ret);
++	}
+ 	RSS_INFO("IVS: resumed");
+ }
+ 
+@@ -475,7 +538,7 @@
+ 	atomic_store(&st->ivs_motion, result->count > 0);
+ }
+ 
+-static void ivs_process_persondet_result(rvd_state_t *st, void *result)
++static void ivs_read_persondet(const void *raw, rss_ivs_detect_result_t *result, int64_t now)
+ {
+ 	/*
+ 	 * persondet_param_output_t layout (from SDK header):
+@@ -490,58 +553,48 @@
+ 	 * All reads use memcpy to avoid strict-aliasing violations on the
+ 	 * opaque vendor buffer (LTO TBAA could reorder direct casts).
+ 	 */
+-#define PD_PERSON_OFF  8
+-#define PD_PERSON_SIZE 36
+-#define PD_SHOWBOX_OFF 16
+-#define PD_CONF_OFF    32
+-#define PD_MAX_PERSONS 20
++	enum { person_offset = 8, person_size = 36, box_offset = 16, confidence_offset = 32,
++	       max_people = 20 };
+ 
+ 	int count;
+-	memcpy(&count, result, sizeof(int));
++	memcpy(&count, raw, sizeof(count));
+ 	if (count < 0)
+ 		count = 0;
+-	if (count > PD_MAX_PERSONS)
+-		count = PD_MAX_PERSONS;
++	if (count > max_people)
++		count = max_people;
+ 	if (count > RSS_IVS_MAX_DETECTIONS)
+ 		count = RSS_IVS_MAX_DETECTIONS;
++	*result = (rss_ivs_detect_result_t){.count = count, .timestamp = now};
++
++	const char *base = (const char *)raw + person_offset;
++	for (int i = 0; i < count; i++) {
++		const char *person = base + i * person_size;
++		int box[4];
++		memcpy(box, person + box_offset, sizeof(box));
++		result->detections[i].box = (rss_rect_t){box[0], box[1], box[2], box[3]};
++		memcpy(&result->detections[i].confidence, person + confidence_offset, sizeof(float));
++		result->detections[i].class_id = 0;
++	}
++}
+ 
++static void ivs_process_persondet_result(rvd_state_t *st, const void *raw)
++{
+ 	int64_t now = rss_timestamp_us();
++	rss_ivs_detect_result_t result;
++	ivs_read_persondet(raw, &result, now);
+ 	bool prev = atomic_load(&st->ivs_motion);
+ 
+-	if (count > 0) {
++	if (result.count > 0) {
+ 		atomic_store(&st->ivs_motion, true);
+-		atomic_store(&st->ivs_person_count, count);
++		atomic_store(&st->ivs_person_count, result.count);
+ 		atomic_store(&st->ivs_motion_ts, now);
+ 
+ 		pthread_mutex_lock(&st->ivs_det_lock);
+-		st->ivs_detections.count = count;
+-		st->ivs_detections.timestamp = now;
+-
+-		const char *base = (const char *)result + PD_PERSON_OFF;
+-		for (int i = 0; i < count; i++) {
+-			const char *pi = base + i * PD_PERSON_SIZE;
+-			int sb[4];
+-			float conf;
+-			memcpy(sb, pi + PD_SHOWBOX_OFF, sizeof(sb));
+-			memcpy(&conf, pi + PD_CONF_OFF, sizeof(conf));
+-
+-			st->ivs_detections.detections[i].box = (rss_rect_t){
+-				sb[0], sb[1],
+-				sb[2], sb[3],
+-			};
+-			st->ivs_detections.detections[i].confidence = conf;
+-			st->ivs_detections.detections[i].class_id = 0;
+-		}
++		st->ivs_detections = result;
+ 		pthread_mutex_unlock(&st->ivs_det_lock);
+ 
+-#undef PD_PERSON_OFF
+-#undef PD_PERSON_SIZE
+-#undef PD_SHOWBOX_OFF
+-#undef PD_CONF_OFF
+-#undef PD_MAX_PERSONS
+-
+ 		if (!prev)
+-			RSS_DEBUG("IVS: %d person(s) detected", count);
++			RSS_DEBUG("IVS: %d person(s) detected", result.count);
+ 	} else {
+ 		/* No detection this frame — hold previous results for 2s
+ 		 * so the OSD overlay doesn't flicker on brief gaps */
+@@ -557,6 +610,38 @@
+ 	}
+ }
+ 
++static void ivs_poll_tc25_persondet(rvd_state_t *st)
++{
++	if (!atomic_load(&st->ivs_tc25_person_active))
++		return;
++
++	int64_t now = rss_timestamp_us();
++	/* The SDK queues six results. Drain without blocking the motion poll. */
++	rss_ivs_detect_result_t latest = {0};
++	for (int i = 0; i < 6; i++) {
++		if (RSS_HAL_CALL(st->ops, ivs_poll_result, st->hal_ctx, TC25_PERSON_CHN, 0) != 0)
++			break;
++		void *raw = NULL;
++		if (RSS_HAL_CALL(st->ops, ivs_get_result, st->hal_ctx, TC25_PERSON_CHN, &raw) != 0 || !raw)
++			break;
++		rss_ivs_detect_result_t sample;
++		ivs_read_persondet(raw, &sample, now);
++		RSS_HAL_CALL(st->ops, ivs_release_result, st->hal_ctx, TC25_PERSON_CHN, raw);
++		if (sample.count > 0)
++			latest = sample;
++	}
++
++	pthread_mutex_lock(&st->ivs_det_lock);
++	if (atomic_load(&st->ivs_tc25_person_active)) {
++		if (latest.count > 0)
++			st->ivs_tc25_people = latest;
++		else if (now - st->ivs_tc25_people.timestamp > 2000000)
++			st->ivs_tc25_people.count = 0;
++		atomic_store(&st->ivs_person_count, st->ivs_tc25_people.count);
++	}
++	pthread_mutex_unlock(&st->ivs_det_lock);
++}
++
+ #ifdef IVS_DETECT
+ /* A pending save raw on this channel: copy the frame for it (rvd_ivs_grab_raw) */
+ static void rvd_ivs_raw_serve_frame(rvd_state_t *st, const IMPFrameInfo *frame)
+@@ -682,6 +767,7 @@
+ 	         (st->ivs_tc25_motion ? "tc25" : "move"));
+ 
+ 	while (rss_running(st->running) && atomic_load(&st->ivs_active)) {
++		ivs_poll_tc25_persondet(st);
+ 		int ret = RSS_HAL_CALL(st->ops, ivs_poll_result, st->hal_ctx, st->ivs_chn, 1000);
+ 		if (ret != 0)
+ 			continue;
+--- a/rvd/rvd_ctrl.c
++++ b/rvd/rvd_ctrl.c
+@@ -1377,12 +1377,13 @@
+ 	if (strcmp(cmd, "ivs-status") == 0) {
+ 		bool motion = atomic_load(&st->ivs_motion);
+ 		int64_t ts = atomic_load(&st->ivs_motion_ts);
+-		int persons = st->ivs_persondet ? atomic_load(&st->ivs_person_count) : -1;
++		bool persondet = st->ivs_persondet || atomic_load(&st->ivs_tc25_person_active);
++		int persons = persondet ? atomic_load(&st->ivs_person_count) : -1;
+ 		cJSON *r = cJSON_CreateObject();
+ 		cJSON_AddStringToObject(r, "status", "ok");
+ 		cJSON_AddBoolToObject(r, "active", atomic_load(&st->ivs_active));
+ 		cJSON_AddBoolToObject(r, "motion", motion);
+-		cJSON_AddBoolToObject(r, "persondet", st->ivs_persondet);
++		cJSON_AddBoolToObject(r, "persondet", persondet);
+ 		cJSON_AddNumberToObject(r, "persons", (double)persons);
+ 		cJSON_AddNumberToObject(r, "timestamp", (double)ts);
+ 		return rss_ctrl_resp_json(resp, resp_size, r);
+@@ -1395,7 +1396,16 @@
+ 		rss_ivs_detect_result_t snap;
+ 		int ivs_w, ivs_h;
+ 		pthread_mutex_lock(&st->ivs_det_lock);
+-		snap = st->ivs_detections;
++		if (atomic_load(&st->ivs_tc25_person_active) && st->ivs_tc25_people.count > 0) {
++			snap = st->ivs_tc25_people;
++			const rss_ivs_detect_result_t *motion = &st->ivs_detections;
++			for (int i = 0; i < motion->count && snap.count < RSS_IVS_MAX_DETECTIONS; i++)
++				snap.detections[snap.count++] = motion->detections[i];
++			if (motion->timestamp > snap.timestamp)
++				snap.timestamp = motion->timestamp;
++		} else {
++			snap = st->ivs_detections;
++		}
+ 		ivs_w = st->ivs_w;
+ 		ivs_h = st->ivs_h;
+ 		pthread_mutex_unlock(&st->ivs_det_lock);

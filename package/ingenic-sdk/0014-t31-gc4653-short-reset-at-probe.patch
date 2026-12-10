@@ -1,0 +1,49 @@
+Subject: [PATCH] sensor: t31 gc4653: allow the TC25 reset pulse at probe
+
+The TC25 stock loader asserts PA18 directly, holds reset for 2 ms,
+and waits 1 ms after release before probing the sensor. Select this
+sequence where the board profile requests it. Use usleep_range for
+the sub-20 ms waits in Linux.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+--- a/3.10.14/sensor-src/t31/gc4653.c
++++ b/3.10.14/sensor-src/t31/gc4653.c
+@@ -60,6 +60,10 @@
+ static int reset_gpio = GPIO_PA(18);
+ module_param(reset_gpio, int, S_IRUGO);
+ MODULE_PARM_DESC(reset_gpio, "Reset GPIO NUM");
++
++static bool short_reset;
++module_param(short_reset, bool, S_IRUGO);
++MODULE_PARM_DESC(short_reset, "Assert reset directly for 2 ms, then wait 1 ms before I2C");
+ 
+ static int pwdn_gpio = -1;
+ module_param(pwdn_gpio, int, S_IRUGO);
+@@ -1336,12 +1340,20 @@
+ 	if (reset_gpio != -1) {
+ 		ret = private_gpio_request(reset_gpio, "sensor_reset");
+ 		if (!ret) {
+-			private_gpio_direction_output(reset_gpio, 1);
+-			private_msleep(10);
+-			private_gpio_direction_output(reset_gpio, 0);
+-			private_msleep(20);
+-			private_gpio_direction_output(reset_gpio, 1);
+-			private_msleep(10);
++			if (short_reset) {
++				/* Stock TC25 SPL: 2 ms asserted, 1 ms before the probe. */
++				private_gpio_direction_output(reset_gpio, 0);
++				usleep_range(2000, 2500);
++				private_gpio_direction_output(reset_gpio, 1);
++				usleep_range(1000, 1500);
++			} else {
++				private_gpio_direction_output(reset_gpio, 1);
++				private_msleep(10);
++				private_gpio_direction_output(reset_gpio, 0);
++				private_msleep(20);
++				private_gpio_direction_output(reset_gpio, 1);
++				private_msleep(10);
++			}
+ 		} else {
+ 			ISP_ERROR("gpio request fail %d\n", reset_gpio);
+ 		}

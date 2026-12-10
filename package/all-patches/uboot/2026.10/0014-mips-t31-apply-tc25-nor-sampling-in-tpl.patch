@@ -1,0 +1,74 @@
+Subject: [PATCH] mips: t31: apply the TC25 NOR sampling delay in TPL
+
+The stock TC25 SFC setup enables WP in GLB and selects half-cycle
+sampling in DEV_CONF before the first NOR transaction. The generic
+SPI driver already configures those fields before probing in SPL.
+Apply the same setup in the TC25 TPL, before its polled NOR read.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/arch/mips/mach-xburst/include/mach/t31-sfc.h b/arch/mips/mach-xburst/include/mach/t31-sfc.h
+--- a/arch/mips/mach-xburst/include/mach/t31-sfc.h
++++ b/arch/mips/mach-xburst/include/mach/t31-sfc.h
+@@ -31,12 +31,14 @@
+ #define SFC_DR			(0x1000)
+ 
+ /* For SFC_GLB */
++#define SFC_GLB_WP_EN		BIT(2)
+ #define THRESHOLD_OFFSET	(7)
+ #define THRESHOLD_MSK		(0x3f << THRESHOLD_OFFSET)
+ #define PHASE_NUM_OFFSET	(3)
+ #define PHASE_NUM_MSK		(0x7 << PHASE_NUM_OFFSET)
+ 
+ /* For SFC_DEV_CONF */
++#define SFC_DEV_CONF_HALF_CYCLE	BIT(16)
+ #define CEDL			BIT(2)
+ #define HOLDDL			BIT(1)
+ #define WPDL			BIT(0)
+diff --git a/arch/mips/mach-xburst/t31/Kconfig b/arch/mips/mach-xburst/t31/Kconfig
+--- a/arch/mips/mach-xburst/t31/Kconfig
++++ b/arch/mips/mach-xburst/t31/Kconfig
+@@ -48,7 +48,8 @@
+ 	  Use the TC25 stock NOR loader drive-strength write for PB0-PB5.
+ 	  Leave the other drive fields at their ROM or reset values.
+ 	  Set the shared NOR pad aliases and the stock bias on PB11
+-	  and the UART2 RX pad during TPL.
++	  and the UART2 RX pad during TPL. Apply the stock SFC sampling
++	  delay and WP enable before the first NOR transfer.
+ 
+ config T31_BOOT_SENSOR_MCLK_HZ
+ 	int "Sensor master clock at Linux handoff (Hz)"
+diff --git a/arch/mips/mach-xburst/t31/sfc.c b/arch/mips/mach-xburst/t31/sfc.c
+--- a/arch/mips/mach-xburst/t31/sfc.c
++++ b/arch/mips/mach-xburst/t31/sfc.c
+@@ -115,6 +115,8 @@
+ {
+ 	void __iomem *port_a = (void __iomem *)GPIO_BASE;
+ 	void __iomem *port_b = (void __iomem *)(GPIO_BASE + 0x1000);
++	u32 glb = THRESHOLD << THRESHOLD_OFFSET;
++	u32 dev_conf = CEDL | HOLDDL | WPDL;
+ 
+ 	if (IS_ENABLED(CONFIG_TPL_BUILD) &&
+ 	    IS_ENABLED(CONFIG_T31_TC25_BOOT_PAD_CONFIG)) {
+@@ -126,6 +128,10 @@
+ 		writel(pins, port_b + GPIO_PXPAT1S(0));
+ 		writel(pins, port_b + GPIO_PXPAT0S(0));
+ 		xburst_gpio_pull_off_split(port_b, pins);
++
++		/* Stock sets these before the first flash transaction. */
++		glb |= SFC_GLB_WP_EN;
++		dev_conf |= SFC_DEV_CONF_HALF_CYCLE;
+ 	}
+ 
+ 	if (IS_ENABLED(CONFIG_TPL_BUILD) && IS_ENABLED(CONFIG_T31_TPL_PB30_HIGH)) {
+@@ -156,8 +162,8 @@
+ 
+ 	ssi_clk_set_rate();
+ 
+-	jz_sfc_writel(THRESHOLD << THRESHOLD_OFFSET, SFC_GLB);
+-	jz_sfc_writel(CEDL | HOLDDL | WPDL, SFC_DEV_CONF);
++	jz_sfc_writel(glb, SFC_GLB);
++	jz_sfc_writel(dev_conf, SFC_DEV_CONF);
+ 
+ 	/* low power consumption */
+ 	jz_sfc_writel(0, SFC_CGE);

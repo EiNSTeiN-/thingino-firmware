@@ -17,5 +17,9 @@
       "active_low": false
     },
     "usb_en": 57
+  },
+  "watchdog": {
+    "timeout": 30,
+    "interval": 5
   }
 }

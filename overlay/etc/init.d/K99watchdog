@@ -1,6 +1,4 @@
 #!/bin/sh
-# shellcheck disable=SC2068
-
 get_wd_device() {
 	jct /etc/thingino.json get watchdog.device 2>/dev/null ||
 		fw_printenv -n watchdog_device
@@ -19,14 +17,10 @@ get_wd_timeout() {
 watchdog_device=$(get_wd_device)
 watchdog_enabled=$(get_wd_enabled)
 watchdog_timeout=$(get_wd_timeout)
+watchdog_interval=$(jct /etc/thingino.json get watchdog.interval 2>/dev/null)
 
 DAEMON="/usr/sbin/watchdog"
-DAEMON_ARGS="-T ${watchdog_timeout:-60} ${watchdog_device:-/dev/watchdog}"
 PIDFILE="/var/run/watchdog.pid"
-
-start_daemon() {
-	start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON" -- $@
-}
 
 stop_daemon() {
 	if [ -f "$PIDFILE" ]; then
@@ -47,8 +41,11 @@ start() {
 		exit 1
 	fi
 
-	# shellcheck disable=SC2086
-	start_daemon $DAEMON_ARGS
+	set -- -T "${watchdog_timeout:-60}"
+	if [ -n "$watchdog_interval" ]; then
+		set -- "$@" -t "$watchdog_interval"
+	fi
+	start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON" -- "$@" "${watchdog_device:-/dev/watchdog}"
 }
 
 stop() {

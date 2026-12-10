@@ -1,0 +1,36 @@
+Subject: [PATCH] t31: use the optics startup AUX0 sample for exposure
+
+Use the sample from the optics handoff for both the GC4653 starting
+registers and the ISP exposure seed. Read AUX0 directly if the handoff
+did not carry a valid TC25 sample. The stock co-processor EV handoff
+continues to take precedence.
+
+diff --git a/src/hal_common.c b/src/hal_common.c
+--- a/src/hal_common.c
++++ b/src/hal_common.c
+@@ -1425,6 +1425,7 @@
+ #define TC25_HANDOFF_DAY 0u
+ #define TC25_HANDOFF_MAX_MODE 4u
+ #define TC25_GC4653_INITIAL_LINES 1440u
++#define TC25_AUX0_MAX_MV 1800
+ #define TC25_GC4653_NIGHT_MV 110
+ #define TC25_GC4653_INIT_AE_NIGHT UINT32_MAX
+ #define TC25_GC4653_GAIN_ONE 1024u
+@@ -1503,7 +1504,16 @@
+         return 0;
+     }
+ 
+-    *millivolts = hal_t31_read_aux0();
++    int startup_mv = -1;
++    const char *sample = getenv("RSS_T31_STARTUP_AUX0_MV");
++    if (sample && *sample >= '0' && *sample <= '9') {
++        char *end;
++        long parsed = strtol(sample, &end, 10);
++        if (*end == '\0' && parsed <= TC25_AUX0_MAX_MV)
++            startup_mv = (int)parsed;
++    }
++
++    *millivolts = startup_mv >= 0 ? startup_mv : hal_t31_read_aux0();
+     unsigned int entry = (unsigned int)*millivolts / T31_START_EV_STEP_MV;
+     if (*millivolts >= 0 && entry < T31_START_EV_ENTRIES &&
+         pread(fd, &ev, sizeof(ev), entry * sizeof(ev)) != sizeof(ev))

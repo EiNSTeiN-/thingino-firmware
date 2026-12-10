@@ -1,0 +1,90 @@
+Subject: [PATCH] ric: pass the startup AUX0 sample to video
+
+The stock TC25 loader uses the same ADC sample for the first exposure
+and optical mode. Carry the available channel-zero sample with the
+optics mode so video can use it after the IR lamp has been set. An
+alternate ADC channel or an unavailable sample leaves the video
+daemon's normal exposure input in use.
+
+diff --git a/ric/ric_main.c b/ric/ric_main.c
+--- a/ric/ric_main.c
++++ b/ric/ric_main.c
+@@ -698,14 +698,14 @@
+ 	}
+ }
+ 
+-static void signal_optics_ready(ric_mode_t mode)
++static void signal_optics_ready(ric_mode_t mode, int aux0_mv)
+ {
+ 	const char pending[] = RSS_RUN_DIR "/ric.optics-ready.tmp";
+ 	const char ready[] = RSS_RUN_DIR "/ric.optics-ready";
+ 	FILE *file = fopen(pending, "w");
+ 
+ 	if (file) {
+-		int written = fputs(mode == RIC_MODE_NIGHT ? "night\n" : "day\n", file);
++		int written = fprintf(file, "%s %d\n", mode == RIC_MODE_NIGHT ? "night" : "day", aux0_mv);
+ 		if (fclose(file) == 0 && written >= 0 && rename(pending, ready) == 0)
+ 			return;
+ 	}
+@@ -797,22 +797,24 @@
+ 		}
+ 	}
+ 
+-	/* Apply the initial mode once, before driving either IR-cut coil. */
++	/* Take the startup sample before driving the coils or the illuminator.
++	 * Forced optical modes still provide the ambient reading for exposure. */
++	bool adc_selects_mode = st.settings.opmode == RIC_AUTO && st.settings.adc_startup_night >= 0;
++	bool share_aux0 = prepare_optics && st.settings.adc_channel == 0;
++	int startup_mv = -1;
++	if (st.adc_initialized && (adc_selects_mode || share_aux0))
++		startup_mv = ric_adc_read(&st);
++
+ 	ric_mode_t initial_mode = RIC_MODE_DAY;
+-	if (st.settings.opmode == RIC_FORCE_NIGHT) {
++	if (st.settings.opmode == RIC_FORCE_NIGHT ||
++	    (adc_selects_mode && startup_mv >= 0 && startup_mv <= st.settings.adc_startup_night))
+ 		initial_mode = RIC_MODE_NIGHT;
+-	} else if (st.settings.opmode == RIC_AUTO && st.adc_initialized &&
+-		   st.settings.adc_startup_night >= 0) {
+-		int millivolts = ric_adc_read(&st);
+-		if (millivolts >= 0 && millivolts <= st.settings.adc_startup_night)
+-			initial_mode = RIC_MODE_NIGHT;
+-	}
+ 	st.current_mode = RIC_MODE_UNSET;
+ 	if (prepare_optics) {
+ 		/* S31raptor waits here before starting the video daemon. The filter
+ 		 * pulse has finished and enabled lamps are set when we signal it. */
+ 		ric_apply_optics(&st, initial_mode);
+-		signal_optics_ready(initial_mode);
++		signal_optics_ready(initial_mode, share_aux0 ? startup_mv : -1);
+ 		wait_for_rvd(&st);
+ 		if (!*st.running) {
+ 			if (st.settings.ir850_enabled)
+diff --git a/config/S31raptor b/config/S31raptor
+--- a/config/S31raptor
++++ b/config/S31raptor
+@@ -183,7 +183,7 @@
+ 		i=$((i + 1))
+ 	done
+ 	if [ -e "$ready" ]; then
+-		read -r ric_startup_mode < "$ready"
++		read -r ric_startup_mode ric_startup_aux0_mv < "$ready"
+ 		printf "  ric  optics ready\n"
+ 	else
+ 		printf "  ric  optics wait timed out; starting video\n"
+@@ -195,12 +195,13 @@
+ 	echo "Starting Raptor Streaming System..."
+ 	mkdir -p "$RUNDIR"
+ 
+-	local ric_started=0 ric_startup_mode=
++	local ric_started=0 ric_startup_mode= ric_startup_aux0_mv=
+ 	start_ric_before_video && ric_started=1
+ 
+ 	# RVD creates SHM rings before their consumers start.
+-	RSS_RVD_INITIAL_ISP_MODE="$ric_startup_mode" \
++	RSS_RVD_INITIAL_ISP_MODE="$ric_startup_mode" \
++	RSS_T31_STARTUP_AUX0_MV="$ric_startup_aux0_mv" \
+ 		start-stop-daemon -S -b -x /usr/bin/rvd -- -c "$CONF"
+ 	printf "  %-4s started\n" "rvd"
+ 
+ 	# Wait for the main ring before starting its consumers.

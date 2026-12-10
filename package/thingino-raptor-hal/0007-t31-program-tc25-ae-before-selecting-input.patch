@@ -1,0 +1,78 @@
+Subject: [PATCH] hal: t31: program TC25 sensor startup before selecting its input
+
+The T31 AddSensor call selects the sensor input and triggers the
+GC4653 register table. Write the paired exposure/gain parameter
+before that call. Reuse the ADC sample for the normal ISP seed
+after the sensor registers, and keep the optional co-processor
+handoff independent.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/src/hal_common.c b/src/hal_common.c
+--- a/src/hal_common.c
++++ b/src/hal_common.c
+@@ -1512,11 +1512,16 @@
+     return le32toh(ev);
+ }
+ 
+-static void hal_t31_set_gc4653_initial_ae(int millivolts, uint32_t ev)
++static uint32_t hal_t31_prepare_gc4653_initial_ae(int *sample_mv)
+ {
+     const char *enabled = getenv("RSS_TC25_GC4653_INITIAL_AE");
+     if (!enabled || strcmp(enabled, "1") != 0)
+-        return;
++        return 0;
++
++    uint32_t ev = 0;
++    if (access(TC25_HANDOFF_PARAMETERS "mode", F_OK) != 0)
++        ev = hal_t31_read_ambient_ev(sample_mv);
++    int millivolts = *sample_mv;
+ 
+     /* Minimum Q10 requests selecting each stock GC4653 gain index. */
+     static const uint32_t gain_thresholds[] = {
+@@ -1543,7 +1548,7 @@
+     int fd = open(GC4653_INIT_AE_PARAMETER, O_WRONLY | O_CLOEXEC);
+     if (fd < 0) {
+         HAL_LOG_WARN("GC4653 initial AE: %s", strerror(errno));
+-        return;
++        return ev;
+     }
+     char text[16];
+     uint32_t initial_ae = night ? TC25_GC4653_INIT_AE_NIGHT :
+@@ -1555,16 +1560,15 @@
+         HAL_LOG_INFO("GC4653 initial AE: AUX0 %d mV, %u lines, gain index %u",
+                      millivolts, lines, gain);
+     close(fd);
+-}
+-
+-static void hal_t31_seed_exposure(void)
++    return ev;
++}
++
++static void hal_t31_seed_exposure(int millivolts, uint32_t ambient_ev)
+ {
+     uint32_t ev;
+-    int millivolts = -1;
+     bool handoff = hal_t31_take_handoff(&ev);
+     if (!handoff)
+-        ev = hal_t31_read_ambient_ev(&millivolts);
+-    hal_t31_set_gc4653_initial_ae(millivolts, ev);
++        ev = millivolts >= 0 ? ambient_ev : hal_t31_read_ambient_ev(&millivolts);
+     if (handoff && ev == 0) {
+         HAL_LOG_INFO("startup AE: TC25 daytime handoff");
+         return;
+@@ -1729,9 +1733,13 @@
+     HAL_CHECK(IMP_ISP_EnableSensor(), err_del_sensors);
+ #else
+     /* T20/T21/T30/T31: single sensor only */
++#if defined(PLATFORM_T31) && defined(HAL_MODULE_VIDEO)
++    int startup_mv = -1;
++    uint32_t ambient_ev = hal_t31_prepare_gc4653_initial_ae(&startup_mv);
++#endif
+     HAL_CHECK(IMP_ISP_AddSensor(&c->imp_sensors[0]), err_isp_close);
+ #if defined(PLATFORM_T31) && defined(HAL_MODULE_VIDEO)
+-    hal_t31_seed_exposure();
++    hal_t31_seed_exposure(startup_mv, ambient_ev);
+ #endif
+     HAL_CHECK(IMP_ISP_EnableSensor(), err_del_sensors);
+ #endif

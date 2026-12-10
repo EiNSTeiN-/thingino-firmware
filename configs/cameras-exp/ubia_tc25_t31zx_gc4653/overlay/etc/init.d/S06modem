@@ -1,0 +1,11 @@
+#!/bin/sh
+
+[ "$1" = start ] || exit 0
+
+# The TC25 stock app selects PA7 as input and asserts PA6 for package 122.
+gpio input 7
+
+# S05usb powers the modem through active-high PB25.
+if [ "$(cat /sys/class/gpio/gpio57/value 2>/dev/null)" = 1 ]; then
+	gpio high 6
+fi

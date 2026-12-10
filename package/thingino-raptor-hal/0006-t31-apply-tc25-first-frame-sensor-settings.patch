@@ -1,0 +1,90 @@
+Subject: [PATCH] hal: t31: apply TC25 first-frame sensor exposure and gain
+
+At startup the stock TC25 enables night capture with its default
+1440-line, highest-gain sensor profile. In daylight it caps the
+initial integration at 1440 lines and quantizes the residual gain.
+Use the thresholds observed from the stock GC4653 quantizer and
+set the paired sensor control before enabling the pipeline.
+The existing one-shot ISP exposure seed still handles the AE loop.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/src/hal_common.c b/src/hal_common.c
+--- a/src/hal_common.c
++++ b/src/hal_common.c
+@@ -1424,6 +1424,11 @@
+ #define TC25_HANDOFF_USED "/run/raptor-tc25-isp-handoff.used"
+ #define TC25_HANDOFF_DAY 0u
+ #define TC25_HANDOFF_MAX_MODE 4u
++#define TC25_GC4653_INITIAL_LINES 1440u
++#define TC25_GC4653_NIGHT_MV 110
++#define TC25_GC4653_GAIN_ONE 1024u
++#define GC4653_INIT_AE_GAIN_BITS 8
++#define GC4653_INIT_AE_PARAMETER "/sys/module/sensor_gc4653_t31/parameters/init_ae"
+ #define JZ_ADC_ENABLE 0
+ #define JZ_ADC_DISABLE 1
+ 
+@@ -1506,17 +1511,61 @@
+     return le32toh(ev);
+ }
+ 
++static void hal_t31_set_gc4653_initial_ae(int millivolts, uint32_t ev)
++{
++    const char *enabled = getenv("RSS_TC25_GC4653_INITIAL_AE");
++    if (!enabled || strcmp(enabled, "1") != 0)
++        return;
++
++    /* Minimum Q10 requests selecting each stock GC4653 gain index. */
++    static const uint32_t gain_thresholds[] = {
++        1024, 1200, 1424, 1696, 2048, 2416, 2864, 3392, 4096,
++        4848, 5728, 6784, 8192, 9696, 11456, 13584, 16384,
++        19408, 22927, 27167, 32767, 38815, 45870, 54349, 65532, 77644,
++    };
++    const unsigned int last_gain = sizeof(gain_thresholds) / sizeof(gain_thresholds[0]) - 1;
++    unsigned int lines = 0, gain = 0;
++    if (millivolts >= 0 && millivolts <= TC25_GC4653_NIGHT_MV) {
++        lines = TC25_GC4653_INITIAL_LINES;
++        gain = last_gain;
++    } else if (millivolts > TC25_GC4653_NIGHT_MV && ev != 0 && ev <= INT32_MAX) {
++        /* The stock core replaces positive EVs below four with 20. */
++        if (ev < 4)
++            ev = 20;
++        lines = ev < TC25_GC4653_INITIAL_LINES ? ev : TC25_GC4653_INITIAL_LINES;
++        uint32_t requested = (uint64_t)ev * TC25_GC4653_GAIN_ONE / lines;
++        while (gain < last_gain && requested >= gain_thresholds[gain + 1])
++            gain++;
++    }
++
++    int fd = open(GC4653_INIT_AE_PARAMETER, O_WRONLY | O_CLOEXEC);
++    if (fd < 0) {
++        HAL_LOG_WARN("GC4653 initial AE: %s", strerror(errno));
++        return;
++    }
++    char text[16];
++    int length = snprintf(text, sizeof(text), "%u\n",
++                          (lines << GC4653_INIT_AE_GAIN_BITS) | gain);
++    if (write(fd, text, length) != length)
++        HAL_LOG_WARN("write GC4653 initial AE: %s", strerror(errno));
++    else if (lines != 0)
++        HAL_LOG_INFO("GC4653 initial AE: AUX0 %d mV, %u lines, gain index %u",
++                     millivolts, lines, gain);
++    close(fd);
++}
++
+ static void hal_t31_seed_exposure(void)
+ {
+     uint32_t ev;
+     int millivolts = -1;
+     bool handoff = hal_t31_take_handoff(&ev);
++    if (!handoff)
++        ev = hal_t31_read_ambient_ev(&millivolts);
++    hal_t31_set_gc4653_initial_ae(millivolts, ev);
+     if (handoff && ev == 0) {
+         HAL_LOG_INFO("startup AE: TC25 daytime handoff");
+         return;
+     }
+-    if (!handoff)
+-        ev = hal_t31_read_ambient_ev(&millivolts);
+     if (ev == 0 || ev > INT32_MAX)
+         return;
+ 

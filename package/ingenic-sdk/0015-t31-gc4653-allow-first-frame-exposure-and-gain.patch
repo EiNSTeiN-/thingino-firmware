@@ -1,0 +1,69 @@
+Subject: [PATCH] sensor: t31 gc4653: allow exposure and gain before first frame
+
+Accept one paired exposure-lines and analog-gain-index setting for
+1440p linear startup. Apply the existing gain table after OTP and
+before streaming, with the same exposure limits as init_exposure_lines.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/3.10.14/sensor-src/t31/gc4653.c b/3.10.14/sensor-src/t31/gc4653.c
+--- a/3.10.14/sensor-src/t31/gc4653.c
++++ b/3.10.14/sensor-src/t31/gc4653.c
+@@ -47,6 +47,7 @@
+ #define SENSOR_STREAM_ON 0x09
+ #define SENSOR_REG_EXPOSURE_HIGH 0x0202
+ #define SENSOR_REG_EXPOSURE_LOW 0x0203
++#define SENSOR_START_AE_GAIN_BITS 8
+ 
+ // ============================================================================
+ // TIMING AND PERFORMANCE
+@@ -100,6 +101,10 @@
+ static bool stream_after_otp;
+ module_param(stream_after_otp, bool, S_IRUGO);
+ MODULE_PARM_DESC(stream_after_otp, "Finish OTP setup before enabling the 1440p linear stream");
++
++static unsigned int init_ae;
++module_param(init_ae, uint, 0644);
++MODULE_PARM_DESC(init_ae, "1440p linear startup: exposure lines in upper bits, gain index in low 8 bits (0 uses defaults)");
+ 
+ struct regval_list {
+     uint16_t reg_num;
+@@ -1054,12 +1059,22 @@
+ }
+ #endif
+ 
++static int sensor_set_analog_gain(struct tx_isp_subdev *sd, int value);
++
+ static int sensor_write_array(struct tx_isp_subdev *sd, struct regval_list *vals) {
+ 	bool linear_1440p = vals == sensor_init_regs_2560_1440_25fps_mipi;
+ 	unsigned int exposure = linear_1440p ? init_exposure_lines : 0;
++	unsigned int initial_ae = linear_1440p ? ACCESS_ONCE(init_ae) : 0;
++	unsigned int gain_index = initial_ae & ((1U << SENSOR_START_AE_GAIN_BITS) - 1);
+ 	bool defer_stream = linear_1440p && stream_after_otp;
+ 	bool enable_stream = false;
+ 	int ret;
++
++	if (initial_ae) {
++		exposure = initial_ae >> SENSOR_START_AE_GAIN_BITS;
++		if (!defer_stream || !exposure || gain_index >= ARRAY_SIZE(sensor_again_lut))
++			return -EINVAL;
++	}
+ 
+ 	if (exposure && (exposure < sensor_attr.min_integration_time_native ||
+ 			 exposure > sensor_attr.max_integration_time_native)) {
+@@ -1089,8 +1104,14 @@
+ 			return ret;
+ 	}
+ 
+-	if (enable_stream)
++	if (enable_stream) {
++		if (initial_ae) {
++			ret = sensor_set_analog_gain(sd, gain_index);
++			if (ret < 0)
++				return ret;
++		}
+ 		return sensor_write(sd, SENSOR_REG_STREAM, SENSOR_STREAM_ON);
++	}
+ 
+ 	return 0;
+ }

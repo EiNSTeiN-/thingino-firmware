@@ -1,0 +1,49 @@
+Subject: [PATCH] mips: t31: initialize PB30 before the TPL NOR load
+
+The stock UbiA TC25 loader masks GPIO62 as a GPIO, selects output and
+drives it high at 0x800051fc through 0x8000520c before probing the NOR.
+Give the board profile an opt-in for the same four writes and ordering.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/arch/mips/mach-xburst/t31/Kconfig b/arch/mips/mach-xburst/t31/Kconfig
+--- a/arch/mips/mach-xburst/t31/Kconfig
++++ b/arch/mips/mach-xburst/t31/Kconfig
+@@ -31,8 +31,16 @@ config T31_TPL_PB17_LOW
+ 	help
+ 	  Drive GPIO49 low before TPL configures the SFC for the NOR load.
+ 	  The UbiA TC25 stock loader initializes this pad in the first stage.
+
++config T31_TPL_PB30_HIGH
++	bool "Drive PB30 high before the TPL NOR load"
++	depends on TPL && !SPL_MMC && !SPL_XBURST1_SFC_NAND_BOOT
++	depends on !SPL_T31_USB_BOOT
++	help
++	  Drive GPIO62 high before TPL configures the SFC for the NOR load.
++	  The UbiA TC25 stock loader initializes this pad in the first stage.
++
+ config SYS_SOC
+ 	default "t31"
+
+ config SYS_DCACHE_SIZE
+diff --git a/arch/mips/mach-xburst/t31/sfc.c b/arch/mips/mach-xburst/t31/sfc.c
+--- a/arch/mips/mach-xburst/t31/sfc.c
++++ b/arch/mips/mach-xburst/t31/sfc.c
+@@ -108,6 +108,17 @@ static void ssi_clk_set_rate(void)
+  */
+ void t31_spl_sfc_clk_init(void)
+ {
++	if (IS_ENABLED(CONFIG_TPL_BUILD) && IS_ENABLED(CONFIG_T31_TPL_PB30_HIGH)) {
++		/* T31 port B starts 0x1000 bytes after port A. */
++		void __iomem *port = (void __iomem *)(GPIO_BASE + 0x1000);
++		u32 pin = BIT(30);
++
++		writel(pin, port + GPIO_PXINTC(0));
++		writel(pin, port + GPIO_PXMSKS(0));
++		writel(pin, port + GPIO_PXPAT1C(0));
++		writel(pin, port + GPIO_PXPAT0S(0));
++	}
++
+ 	if (IS_ENABLED(CONFIG_TPL_BUILD) && IS_ENABLED(CONFIG_T31_TPL_PB17_LOW)) {
+ 		/* T31 port B starts 0x1000 bytes after port A. */
+ 		void __iomem *port = (void __iomem *)(GPIO_BASE + 0x1000);

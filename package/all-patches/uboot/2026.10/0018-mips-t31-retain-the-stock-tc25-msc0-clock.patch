@@ -1,0 +1,75 @@
+Subject: [PATCH] mips: t31: retain the stock TC25 MSC0 clock
+
+The TC25 supplies MSC0 from SCLKA with the CDR divider set to 28
+and a fixed post-divider of two. The U-Boot MMC probe currently
+switches to MPLL and programs the pre-divider as if the fixed
+divide-by-two stage were absent. Keep the board-selected source
+and report the effective rate when configuring this camera.
+
+diff --git a/arch/mips/mach-xburst/t31/Kconfig b/arch/mips/mach-xburst/t31/Kconfig
+--- a/arch/mips/mach-xburst/t31/Kconfig
++++ b/arch/mips/mach-xburst/t31/Kconfig
+@@ -66,6 +66,14 @@
+ 	  as on the UbiA TC25. Initialize it when the U-Boot DWC2 host is
+ 	  probed. Linux sets up the PHY when it starts its own driver.
+ 
++config T31_TC25_MSC0_CLOCK
++	bool "Keep the stock TC25 MSC0 clock source and divider"
++	depends on TARGET_ISVP_T31 && CLK_INGENIC_T31
++	help
++	  Keep the SCLKA source selected by the board for the MSC0 card
++	  slot. Include the controller clock's fixed divide by two when
++	  programming and reporting its rate.
++
+ config T31_BOOT_SENSOR_MCLK_HZ
+ 	int "Sensor master clock at Linux handoff (Hz)"
+ 	depends on CLK_INGENIC_T31 && TARGET_ISVP_T31
+diff --git a/drivers/clk/ingenic/clk-t31.c b/drivers/clk/ingenic/clk-t31.c
+--- a/drivers/clk/ingenic/clk-t31.c
++++ b/drivers/clk/ingenic/clk-t31.c
+@@ -80,6 +80,7 @@
+ 	u8 gate_bit;	/* gate bit (set = clock disabled) */
+ 	u8 exact;	/* rate must divide exactly; may retarget the source */
+ 	u8 keep_src;	/* a rate change keeps the selected source */
++	u8 post_div;	/* fixed divider after the CDR, zero means one */
+ };
+ 
+ #define NO_GATE 0xffff
+@@ -94,7 +95,9 @@
+  */
+ static const struct t31_clk_desc t31_clks[T31_CLK_COUNT] = {
+ 	[T31_CLK_SFC]  = { CPM_SSICDR, 28, 27, 26, CPM_CLKGR0, 20 },
+-	[T31_CLK_MSC0] = { CPM_MSC0CDR, 29, 28, 27, CPM_CLKGR0, 4 },
++	[T31_CLK_MSC0] = { CPM_MSC0CDR, 29, 28, 27, CPM_CLKGR0, 4,
++		.keep_src = IS_ENABLED(CONFIG_T31_TC25_MSC0_CLOCK),
++		.post_div = IS_ENABLED(CONFIG_T31_TC25_MSC0_CLOCK) ? 2 : 0 },
+ 	[T31_CLK_MSC1] = { CPM_MSC1CDR, 29, 28, 27, CPM_CLKGR0, 5 },
+ 	/*
+ 	 * The GMAC leaf feeds the RMII PHY reference, which tolerates
+@@ -219,7 +222,7 @@
+ 		return EXT_RATE;
+ 
+ 	return t31_parent_rate(p, d->cdr) /
+-	       ((cpm_r(p, d->cdr) & CDR_DIV_MASK) + 1);
++	       ((cpm_r(p, d->cdr) & CDR_DIV_MASK) + 1) / (d->post_div ?: 1);
+ }
+ 
+ /*
+@@ -274,7 +277,7 @@
+ 	src = CDR_SRC_MPLL;
+ 	if (d->keep_src)
+ 		src = (cpm_r(p, d->cdr) & CDR_SRC_MASK) >> CDR_SRC_SHIFT;
+-	parent = t31_src_rate(p, src);
++	parent = t31_src_rate(p, src) / (d->post_div ?: 1);
+ 
+ 	if (d->exact && (!parent || parent % rate)) {
+ 		/*
+@@ -288,7 +291,7 @@
+ 		int i;
+ 
+ 		for (i = 0; i < ARRAY_SIZE(alt); i++) {
+-			ulong r = t31_src_rate(p, alt[i]);
++			ulong r = t31_src_rate(p, alt[i]) / (d->post_div ?: 1);
+ 
+ 			if (r >= rate && !(r % rate)) {
+ 				src = alt[i];

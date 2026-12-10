@@ -1,0 +1,29 @@
+Subject: [PATCH] i2c: jz: use the stock TC25 sensor bus timing
+
+The TC25 stock SPL programs standard mode with SCL counts 450/550
+and an SDA hold/setup of 150/31. Stock Linux retains those settings
+through sensor identification and streaming. Use the same register
+values for the TC25's 100 kHz I2C0 with a 100 MHz controller clock.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/drivers/i2c/busses/i2c-v12-jz.c b/drivers/i2c/busses/i2c-v12-jz.c
+--- a/drivers/i2c/busses/i2c-v12-jz.c
++++ b/drivers/i2c/busses/i2c-v12-jz.c
+@@ -863,6 +863,16 @@
+ 		i2c_writel(i2c, I2C_CTRL, tmp);
+ 	}
+ 
++	/* Stock TC25 Linux retains these I2C0 settings from SPL. */
++	if (IS_ENABLED(CONFIG_T31_TC25_PAD_CONFIG) && i2c->adap.nr == 0 &&
++	    rate == 100000 && dev_clk == 100000000) {
++		i2c_writel(i2c, I2C_SHCNT, 450);
++		i2c_writel(i2c, I2C_SLCNT, 550);
++		i2c_writel(i2c, I2C_SDAHD, 150);
++		i2c_writel(i2c, I2C_SDASU, 31);
++		return 0;
++	}
++
+ 	/*         high
+ 	 *         ____     ____      ____      ____
+ 	 *  clk __|  | |___|    |____|    |____|    |___

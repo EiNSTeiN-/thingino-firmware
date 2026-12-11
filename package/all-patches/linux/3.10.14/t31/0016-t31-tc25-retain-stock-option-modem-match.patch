@@ -1,0 +1,35 @@
+Subject: [PATCH] USB: serial: retain the TC25 stock 1e0e:9011 match
+
+The TC25 vendor kernel lists 1e0e:9011 in option_ids and reserves
+interfaces 0 and 1. Apply the same interface policy on the TC25 so
+loading Option preserves the modem's network interfaces.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/drivers/usb/serial/option.c b/drivers/usb/serial/option.c
+--- a/drivers/usb/serial/option.c
++++ b/drivers/usb/serial/option.c
+@@ -498,6 +498,12 @@ static const struct option_blacklist_info net_intf1_blacklist = {
+ 	.reserved = BIT(1),
+ };
+ 
++#ifdef CONFIG_T31_TC25_PAD_CONFIG
++static const struct option_blacklist_info tc25_9011_blacklist = {
++	.reserved = BIT(0) | BIT(1),
++};
++#endif
++
+ static const struct option_blacklist_info net_intf2_blacklist = {
+ 	.reserved = BIT(2),
+ };
+@@ -1206,6 +1212,10 @@ static const struct usb_device_id option_ids[] = {
+ 	{ USB_DEVICE(TOSHIBA_VENDOR_ID, TOSHIBA_PRODUCT_G450) },
+ 	{ USB_DEVICE(TOSHIBA_VENDOR_ID, TOSHIBA_PRODUCT_HSDPA_MINICARD ) }, /* Toshiba 3G HSDPA == Novatel Expedite EU870D MiniCard */
+ 	{ USB_DEVICE(ALINK_VENDOR_ID, 0x9000) },
++#ifdef CONFIG_T31_TC25_PAD_CONFIG
++	{ USB_DEVICE(ALINK_VENDOR_ID, 0x9011),
++	  .driver_info = (kernel_ulong_t)&tc25_9011_blacklist },
++#endif
+ 	{ USB_DEVICE(ALINK_VENDOR_ID, ALINK_PRODUCT_PH300) },
+ 	{ USB_DEVICE_AND_INTERFACE_INFO(ALINK_VENDOR_ID, ALINK_PRODUCT_3GU, 0xff, 0xff, 0xff) },
+ 	{ USB_DEVICE(ALCATEL_VENDOR_ID, ALCATEL_PRODUCT_X060S_X200),

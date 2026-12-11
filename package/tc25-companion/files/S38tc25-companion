@@ -1,0 +1,5 @@
+#!/bin/sh
+
+[ "$1" = start ] || exit 0
+
+(/usr/sbin/tc25-companion 2>&1 | logger -t tc25-companion) &

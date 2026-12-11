@@ -1,0 +1,70 @@
+From: Francois Chagnon <fc@francoischagnon.net>
+Subject: [PATCH] env: restore TC25 NOR defaults after a CRC failure
+
+A TC25 with an erased environment boots with the correct defaults.
+The first Linux fw_setenv call can then persist its own generic
+defaults, which omit board variables needed for the next cold boot.
+
+For the TC25 NOR profile, save the compiled environment after a
+successful SPI read with a bad CRC. Keep the existing read-error path.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+---
+diff --git a/arch/mips/mach-xburst/t31/Kconfig b/arch/mips/mach-xburst/t31/Kconfig
+--- a/arch/mips/mach-xburst/t31/Kconfig
++++ b/arch/mips/mach-xburst/t31/Kconfig
+@@ -74,6 +74,16 @@
+ 	  slot. Include the controller clock's fixed divide by two when
+ 	  programming and reporting its rate.
+ 
++config T31_TC25_RESTORE_NOR_ENV
++	bool "Restore the TC25 SPI NOR environment from built-in defaults"
++	depends on TARGET_ISVP_T31 && ENV_IS_IN_SPI_FLASH && !ENV_REDUNDANT
++	depends on CMD_SAVEENV
++	help
++	  When the SPI NOR environment reads successfully but its CRC is
++	  invalid, restore the camera's built-in defaults before Linux
++	  starts. This keeps userspace updates based on the camera's flash
++	  map and console settings.
++
+ config T31_BOOT_SENSOR_MCLK_HZ
+ 	int "Sensor master clock at Linux handoff (Hz)"
+ 	depends on CLK_INGENIC_T31 && TARGET_ISVP_T31
+diff --git a/env/sf.c b/env/sf.c
+--- a/env/sf.c
++++ b/env/sf.c
+@@ -269,6 +269,7 @@
+ 
+ static int env_sf_load(void)
+ {
++	bool restore_defaults = false;
+ 	int ret;
+ 	char *buf = NULL;
+ 	struct spi_flash *env_flash;
+@@ -291,13 +292,21 @@
+ 	}
+ 
+ 	ret = env_import(buf, 1, H_EXTERNAL);
++	restore_defaults = IS_ENABLED(CONFIG_T31_TC25_RESTORE_NOR_ENV) &&
++			   ret == -ENOMSG;
++
++err_read:
++	spi_flash_free(env_flash);
++out:
++	free(buf);
++	if (restore_defaults) {
++		puts("Restoring TC25 SPI environment from built-in defaults\n");
++		ret = env_sf_save();
++		if (ret)
++			printf("Could not restore TC25 SPI environment (%d)\n", ret);
++	}
+ 	if (!ret)
+ 		gd->env_valid = ENV_VALID;
+-
+-err_read:
+-	spi_flash_free(env_flash);
+-out:
+-	free(buf);
+ 
+ 	return ret;
+ }

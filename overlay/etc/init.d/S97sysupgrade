@@ -5,7 +5,15 @@ PORTAL_MODE_FLAG="/run/portal_mode"
 start() {
 	echo -c 15 "Checking sysupgrade"
 
-	if [ "true" != "$(fw_printenv -n sysupgrade_complete)" ]; then
+	sysupgrade_status=$(fw_printenv -n sysupgrade_complete 2>&1)
+	case "$sysupgrade_status" in
+		*"Bad CRC, using default environment"*)
+			echo -c 160 "- Skipping sysupgrade marker on an invalid boot environment"
+			return 0
+			;;
+	esac
+
+	if [ "true" != "$sysupgrade_status" ]; then
 		echo -c 240 -e "- Mark sysupgrade complete"
 		fw_setenv sysupgrade_complete true
 

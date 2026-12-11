@@ -1,0 +1,25 @@
+Subject: [PATCH] RVD: initialize the stock TC25 PersonDet group attributes
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+--- a/rvd/rvd_osd.c
++++ b/rvd/rvd_osd.c
+@@ -243,6 +243,8 @@
+ 		return;
+ 	int group = st->streams[s].chn;
+ 	rss_osd_region_t rect = tc25_rect(s, (rss_rect_t){0, 0, 10, 10});
++	/* Stock keeps both slots hidden on layer 1 with global alpha off. */
++	rect.layer = 1;
+ 	for (int i = 0; i < TC25_PERSON_OSD_SLOTS; i++) {
+ 		rvd_tc25_osd_slot_t *slot = &st->tc25_osd[s][i];
+ 		int handle;
+@@ -252,7 +254,8 @@
+ 			RSS_HAL_CALL(st->ops, osd_destroy_region, st->hal_ctx, handle);
+ 			continue;
+ 		}
+-		if (RSS_HAL_CALL(st->ops, osd_set_region_attr, st->hal_ctx, handle, &rect) != 0) {
++		if (RSS_HAL_CALL(st->ops, osd_set_region_attr, st->hal_ctx, handle, &rect) != 0 ||
++		    RSS_HAL_CALL(st->ops, osd_set_group_region_attr, st->hal_ctx, handle, group, false, &rect) != 0) {
+ 			RSS_HAL_CALL(st->ops, osd_unregister_region, st->hal_ctx, handle, group);
+ 			RSS_HAL_CALL(st->ops, osd_destroy_region, st->hal_ctx, handle);
+ 			continue;

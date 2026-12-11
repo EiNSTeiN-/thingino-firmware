@@ -16,11 +16,20 @@
 #include <unistd.h>
 
 #define UART "/dev/ttyS1"
+#define COMPANION_LOCK "/run/lock/tc25-companion.lock"
 #define READY_DATA_SIZE 6
 #define READY_REPLY_MIN (READY_DATA_SIZE + 4)
 #define READY_TIMEOUT_MS (501 * 50)
 #define PIR_STARTUP_WAIT_MS 675 /* Stock sent its first PIR request about 0.67 s after READY. */
 #define STOCK_PIR_MODE 3U
+#define PIR_STATUS_COMMAND 0x95
+#define PIR_POWER_MASK 3
+#define PIR_POWER_ENABLED 1
+/* The stock receiver pauses for 500 ms between dispatches. A full frame
+ * occupies less than 300 ms on the 9600-baud 8E1 link. */
+#define UART_FRAME_TIMEOUT_MS 500
+/* Give the monitor's short serial read/write a chance to finish. */
+#define UART_LOCK_RETRY_US 20000
 #define WIFI_POWER_OFF_SECONDS 2
 #define MODEM_STATUS_TIMEOUT_MS 2000
 #define MODEM_STATUS_REPLY_SIZE 0x4a
@@ -157,6 +166,7 @@ static int configure_pir(int fd, int64_t deadline)
 		return -1;
 	}
 	printf("PIR mode %u requested\n", STOCK_PIR_MODE);
+	fflush(stdout);
 	return 0;
 }
 
@@ -188,9 +198,100 @@ static int ready_probe(int fd, int64_t start, int boot)
 	       data[0], data[1], data[2], data[3], data[4], data[5]);
 
 	// Revision 2 requires an exact PIR mode report, absent from its READY reply.
-	if (boot && ((data[0] & 3) != 1 || data[4] == 2))
+	if (boot && ((data[0] & PIR_POWER_MASK) != PIR_POWER_ENABLED || data[4] == 2))
 		return configure_pir(fd, deadline);
 	return 0;
+}
+
+static void handle_pir_status(int fd, struct uart_reply *reply, int partial_expired)
+{
+	size_t start = 0;
+
+	while (start < reply->received) {
+		const uint8_t *frame = reply->bytes + start;
+		if (frame[0] != 0x7b) {
+			start++;
+			continue;
+		}
+		if (reply->received - start < 2)
+			break;
+		size_t length = frame[1];
+		if (length < 4) {
+			start++;
+			continue;
+		}
+		if (length > reply->received - start) {
+			if (!partial_expired)
+				break;
+			start++;
+			continue;
+		}
+		if (frame_xor(frame, length) != 0xff) {
+			start++;
+			continue;
+		}
+		if (frame[2] == PIR_STATUS_COMMAND && length >= 5 &&
+		    (frame[3] & PIR_POWER_MASK) != PIR_POWER_ENABLED) {
+			int64_t now = monotonic_ms();
+			if (now >= 0)
+				configure_pir(fd, now + UART_FRAME_TIMEOUT_MS);
+		}
+		start += length;
+	}
+	reply->received -= start;
+	memmove(reply->bytes, reply->bytes + start, reply->received);
+}
+
+static int monitor_pir(int fd)
+{
+	struct uart_reply reply = {0};
+	struct pollfd port = {.fd = fd, .events = POLLIN};
+
+	for (;;) {
+		int ready = poll(&port, 1, reply.received ? UART_FRAME_TIMEOUT_MS : -1);
+		if (ready < 0 && errno == EINTR)
+			continue;
+		if (ready < 0)
+			return -1;
+		if (ready > 0 && !(port.revents & POLLIN)) {
+			errno = EIO;
+			return -1;
+		}
+		if (flock(fd, LOCK_EX) < 0)
+			return -1;
+		ssize_t count = -1;
+		if (ready > 0)
+			count = read(fd, reply.bytes + reply.received,
+				     sizeof(reply.bytes) - reply.received);
+		int read_error = errno;
+		if (ready == 0) {
+			handle_pir_status(fd, &reply, 1);
+			reply.received = 0;
+		} else if (count > 0) {
+			reply.received += (size_t)count;
+			handle_pir_status(fd, &reply, 0);
+		}
+		if (flock(fd, LOCK_UN) < 0)
+			return -1;
+		if (count == 0) {
+			errno = EIO;
+			return -1;
+		}
+		if (ready > 0 && count < 0 && read_error != EINTR && read_error != EAGAIN) {
+			errno = read_error;
+			return -1;
+		}
+	}
+}
+
+static int lock_serial(int fd)
+{
+	if (flock(fd, LOCK_EX | LOCK_NB) == 0)
+		return 0;
+	if (errno != EWOULDBLOCK)
+		return -1;
+	usleep(UART_LOCK_RETRY_US);
+	return flock(fd, LOCK_EX | LOCK_NB);
 }
 
 static int wifi_cycle(int fd, int64_t deadline)
@@ -313,12 +414,21 @@ int main(int argc, char **argv)
 
 	int cycle = argc == 2 && strcmp(argv[1], "wifi-cycle") == 0;
 	int boot = argc == 2 && strcmp(argv[1], "boot") == 0;
+	int service = argc == 2 && strcmp(argv[1], "service") == 0;
 
-	if (argc != 1 && !boot && !cycle) {
+	if (argc != 1 && !boot && !cycle && !service) {
 		fprintf(stderr, "Usage: tc25-companion [boot|wifi-cycle|wifi-load MODULE|modem-status]\n");
 		return 2;
 	}
 
+	int guard = -1;
+	if (service) {
+		guard = open(COMPANION_LOCK, O_WRONLY | O_CREAT | O_CLOEXEC, 0666);
+		if (guard < 0 || flock(guard, LOCK_EX) < 0) {
+			perror(COMPANION_LOCK);
+			return 1;
+		}
+	}
 	int fd = open(UART, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
 	if (fd < 0) {
 		perror(UART);
@@ -326,7 +436,7 @@ int main(int argc, char **argv)
 	}
 	int status = 1;
 
-	if (flock(fd, LOCK_EX | LOCK_NB) < 0 || serial_setup(fd) < 0) {
+	if (lock_serial(fd) < 0 || serial_setup(fd) < 0) {
 		perror(UART);
 	} else {
 		int64_t start = monotonic_ms();
@@ -338,9 +448,19 @@ int main(int argc, char **argv)
 			else
 				status = 0;
 		} else {
-			status = ready_probe(fd, start, boot) < 0;
+			status = ready_probe(fd, start, boot || service) < 0;
+			if (service) {
+				close(guard);
+				guard = -1;
+				if (flock(fd, LOCK_UN) < 0 || monitor_pir(fd) < 0) {
+					perror("companion PIR monitor");
+					status = 1;
+				}
+			}
 		}
 	}
 	close(fd);
+	if (guard >= 0)
+		close(guard);
 	return status;
 }

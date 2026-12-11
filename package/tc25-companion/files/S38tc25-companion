@@ -1,8 +1,16 @@
 #!/bin/sh
+set -eu
 
-[ "$1" = start ] || exit 0
+daemon=/usr/sbin/tc25-companion
+pidfile=/run/tc25-companion.pid
 
-(
-	flock -n 9 || exit 0
-	/usr/sbin/tc25-companion boot 2>&1 | logger -t tc25-companion
-) 9>>/run/lock/tc25-companion.lock &
+case "${1:-}" in
+	start)
+		mkdir -p /run/lock
+		start-stop-daemon -S -q -m -p "$pidfile" -x "$daemon" -- service 2>&1 | logger -t tc25-companion &
+		;;
+	stop)
+		start-stop-daemon -K -q -p "$pidfile" -x "$daemon" || true
+		rm -f "$pidfile"
+		;;
+esac

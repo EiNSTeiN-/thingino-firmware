@@ -226,7 +226,7 @@ static int wifi_load(const char *path)
 	if (size != sizeof(magic) || memcmp(magic, ELFMAG, sizeof(magic)) != 0) {
 		/* Leave non-ELF module formats to the existing loader. */
 		close(fd);
-		execl("/sbin/insmod", "insmod", "--", path, options, (char *)NULL);
+		execl("/sbin/insmod", "insmod", path, options, (char *)NULL);
 		perror("insmod");
 		return 1;
 	}

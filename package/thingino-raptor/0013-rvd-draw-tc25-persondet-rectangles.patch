@@ -1,0 +1,237 @@
+Subject: [PATCH] RVD: draw TC25 PersonDet rectangles on both streams
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+--- a/rvd/rvd.h
++++ b/rvd/rvd.h
+@@ -29,6 +29,8 @@
+ #define RVD_OSD_MAX_REGIONS	16
+ #define RVD_OSD_RETRY_INTERVAL	50 /* check ticks (~5s at 10Hz) */
+ #define RVD_OSD_NAME_LEN	32
++#define TC25_PERSON_OSD_STREAMS 2
++#define TC25_PERSON_OSD_SLOTS 2
+ 
+ /*
+  * Thread safety: enc_cfg/fs_cfg are written only by the ctrl handler
+@@ -86,6 +88,13 @@
+ 	int layer;
+ } rvd_osd_region_t;
+ 
++typedef struct {
++	int handle;
++	bool registered;
++	bool showing;
++	unsigned int missed;
++} rvd_tc25_osd_slot_t;
++
+ /* Encoder thread argument (stable lifetime in rvd_state_t) */
+ typedef struct rvd_state rvd_state_t;
+ typedef struct {
+@@ -155,6 +164,8 @@
+ 
+ 	/* OSD */
+ 	bool osd_enabled;
++	bool tc25_persondet_osd;
++	rvd_tc25_osd_slot_t tc25_osd[TC25_PERSON_OSD_STREAMS][TC25_PERSON_OSD_SLOTS];
+ 	bool use_isp_osd;   /* true = ISP OSD (no bind chain), false = IPU OSD */
+ 	int direct_sensors; /* ISP driver's direct (IVDC) sensor count, -1 = unreadable */
+ 	rvd_osd_region_t osd_regions[RVD_MAX_STREAMS][RVD_OSD_MAX_REGIONS];
+@@ -278,6 +289,7 @@
+ void rvd_osd_check(rvd_state_t *st);
+ void *rvd_osd_thread(void *arg);
+ void rvd_osd_set_privacy(rvd_state_t *st, bool enable, int stream);
++void rvd_osd_tc25_people(rvd_state_t *st, const rss_ivs_detect_result_t *result);
+ 
+ /* rvd_ctrl.c */
+ int rvd_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_size, void *userdata);
+--- a/rvd/rvd_pipeline.c
++++ b/rvd/rvd_pipeline.c
+@@ -1775,6 +1775,10 @@
+ 	/* ── 7-10. Create encoder, OSD, bind, rings per stream ── */
+ 	/* IVS init must happen before bind (SDK requires all groups created) */
+ 	st->ivs_enabled = rss_config_get_bool(cfg, "motion", "enabled", false);
++	st->tc25_persondet_osd = st->ivs_enabled &&
++		rss_config_get_bool(cfg, "motion", "tc25_persondet", false) &&
++		rss_config_get_bool(cfg, "motion", "tc25_persondet_osd", false) &&
++		strcmp(rss_config_get_str(cfg, "motion", "algorithm", ""), "tc25") == 0;
+ 	if (st->ivs_enabled) {
+ 		int ivs_ret = rvd_ivs_init(st);
+ 		if (ivs_ret != RSS_OK) {
+--- a/rvd/rvd_osd.c
++++ b/rvd/rvd_osd.c
+@@ -219,6 +219,108 @@
+ 	return rss_config_get_bool(st->cfg, st->streams[s].cfg_sect, "osd_enabled", true);
+ }
+ 
++/* The TC25 stock PersonDet input is 640x360. The main stream uses 4x
++ * coordinates and an eight-pixel stroke, and the substream uses three. */
++static rss_osd_region_t tc25_rect(int s, rss_rect_t box)
++{
++	int scale = s == 0 ? 4 : 1;
++	return (rss_osd_region_t){
++		.type = RSS_OSD_RECT,
++		.x = box.p0_x * scale, .y = box.p0_y * scale,
++		.width = (box.p1_x - box.p0_x) * scale + 1,
++		.height = (box.p1_y - box.p0_y) * scale + 1,
++		.cover_color = 0xff00ff00,
++		.line_width = s == 0 ? 8 : 3,
++	};
++}
++
++static void tc25_osd_init(rvd_state_t *st, int s)
++{
++	if (!st->tc25_persondet_osd || s >= TC25_PERSON_OSD_STREAMS || STREAM_ISP_OSD(st, s))
++		return;
++	unsigned int scale = s == 0 ? 4 : 1;
++	if (st->streams[s].enc_cfg.width != 640 * scale || st->streams[s].enc_cfg.height != 360 * scale)
++		return;
++	int group = st->streams[s].chn;
++	rss_osd_region_t rect = tc25_rect(s, (rss_rect_t){0, 0, 10, 10});
++	for (int i = 0; i < TC25_PERSON_OSD_SLOTS; i++) {
++		rvd_tc25_osd_slot_t *slot = &st->tc25_osd[s][i];
++		int handle;
++		if (RSS_HAL_CALL(st->ops, osd_create_region, st->hal_ctx, &handle, &rect) != 0)
++			continue;
++		if (RSS_HAL_CALL(st->ops, osd_register_region, st->hal_ctx, handle, group) != 0) {
++			RSS_HAL_CALL(st->ops, osd_destroy_region, st->hal_ctx, handle);
++			continue;
++		}
++		if (RSS_HAL_CALL(st->ops, osd_set_region_attr, st->hal_ctx, handle, &rect) != 0) {
++			RSS_HAL_CALL(st->ops, osd_unregister_region, st->hal_ctx, handle, group);
++			RSS_HAL_CALL(st->ops, osd_destroy_region, st->hal_ctx, handle);
++			continue;
++		}
++		*slot = (rvd_tc25_osd_slot_t){.handle = handle, .registered = true};
++	}
++}
++
++static void tc25_osd_show(rvd_state_t *st, int s, rvd_tc25_osd_slot_t *slot, bool show)
++{
++	if (slot->registered && slot->showing != show &&
++	    RSS_HAL_CALL(st->ops, osd_show, st->hal_ctx, slot->handle, st->streams[s].chn, show) == 0)
++		slot->showing = show;
++}
++
++static bool tc25_box_visible(rss_rect_t box)
++{
++	if (box.p0_x < 0 || box.p0_y < 0 || box.p1_x <= box.p0_x || box.p1_y <= box.p0_y ||
++	    box.p1_x >= 640 || box.p1_y >= 360)
++		return false;
++	/* The stock profile compares signed center offsets to limits 20,20. */
++	int x = box.p0_x + (box.p1_x - box.p0_x) / 2;
++	int y = box.p0_y + (box.p1_y - box.p0_y) / 2;
++	return x >= 320 + 20 || y >= 180 + 20;
++}
++
++void rvd_osd_tc25_people(rvd_state_t *st, const rss_ivs_detect_result_t *result)
++{
++	if (!st->tc25_persondet_osd || !st->osd_enabled)
++		return;
++	pthread_mutex_lock(&st->osd_lock);
++	if (result && !atomic_load(&st->ivs_tc25_person_active)) {
++		pthread_mutex_unlock(&st->osd_lock);
++		return;
++	}
++	for (int s = 0; s < TC25_PERSON_OSD_STREAMS && s < st->stream_count; s++) {
++		for (int i = 0; i < TC25_PERSON_OSD_SLOTS; i++) {
++			rvd_tc25_osd_slot_t *slot = &st->tc25_osd[s][i];
++			if (!slot->registered)
++				continue;
++			if (!result || st->privacy[s]) {
++				slot->missed = 0;
++				tc25_osd_show(st, s, slot, false);
++				continue;
++			}
++			if (i >= result->count) {
++				/* Stock hides a slot on the seventh result without it. */
++				if (slot->missed < 7)
++					slot->missed++;
++				if (slot->missed == 7)
++					tc25_osd_show(st, s, slot, false);
++				continue;
++			}
++
++			slot->missed = 0;
++			rss_rect_t box = result->detections[i].box;
++			bool show = tc25_box_visible(box);
++			if (show) {
++				rss_osd_region_t rect = tc25_rect(s, box);
++				show = RSS_HAL_CALL(st->ops, osd_set_region_attr, st->hal_ctx, slot->handle,
++						   &rect) == 0;
++			}
++			tc25_osd_show(st, s, slot, show);
++		}
++	}
++	pthread_mutex_unlock(&st->osd_lock);
++}
++
+ /*
+  * Create initial OSD regions by probing for known element SHMs.
+  * Also scans /dev/shm for any ROD-created regions we don't know about.
+@@ -231,6 +333,7 @@
+ 		RSS_INFO("osd stream%d: disabled by [%s] osd_enabled", s, st->streams[s].cfg_sect);
+ 		return;
+ 	}
++	tc25_osd_init(st, s);
+ 
+ 	st->osd_region_count[s] = 0;
+ 	for (int r = 0; r < RVD_OSD_MAX_REGIONS; r++) {
+@@ -845,6 +948,10 @@
+ 	}
+ 
+ 	__atomic_store_n(&st->privacy[s], enable, __ATOMIC_RELAXED);
++	if (enable && s < TC25_PERSON_OSD_STREAMS) {
++		for (int i = 0; i < TC25_PERSON_OSD_SLOTS; i++)
++			tc25_osd_show(st, s, &st->tc25_osd[s][i], false);
++	}
+ }
+ 
+ void rvd_osd_set_privacy(rvd_state_t *st, bool enable, int stream)
+@@ -930,6 +1037,17 @@
+ {
+ 	if (st->streams[s].is_jpeg)
+ 		return;
++	if (s < TC25_PERSON_OSD_STREAMS) {
++		for (int i = 0; i < TC25_PERSON_OSD_SLOTS; i++) {
++			rvd_tc25_osd_slot_t *slot = &st->tc25_osd[s][i];
++			if (!slot->registered)
++				continue;
++			tc25_osd_show(st, s, slot, false);
++			RSS_HAL_CALL(st->ops, osd_unregister_region, st->hal_ctx, slot->handle, st->streams[s].chn);
++			RSS_HAL_CALL(st->ops, osd_destroy_region, st->hal_ctx, slot->handle);
++			*slot = (rvd_tc25_osd_slot_t){0};
++		}
++	}
+ 
+ 	for (int r = 0; r < st->osd_region_count[s]; r++) {
+ 		rvd_osd_region_t *reg = &st->osd_regions[s][r];
+--- a/rvd/rvd_ivs.c
++++ b/rvd/rvd_ivs.c
+@@ -103,6 +103,7 @@
+ 	st->ivs_tc25_people.timestamp = 0;
+ 	atomic_store(&st->ivs_person_count, 0);
+ 	pthread_mutex_unlock(&st->ivs_det_lock);
++	rvd_osd_tc25_people(st, NULL);
+ }
+ 
+ /*
+@@ -627,6 +628,7 @@
+ 		rss_ivs_detect_result_t sample;
+ 		ivs_read_persondet(raw, &sample, now);
+ 		RSS_HAL_CALL(st->ops, ivs_release_result, st->hal_ctx, TC25_PERSON_CHN, raw);
++		rvd_osd_tc25_people(st, &sample);
+ 		if (sample.count > 0)
+ 			latest = sample;
+ 	}
+--- a/rod/rod_config.c
++++ b/rod/rod_config.c
+@@ -71,6 +71,9 @@
+ 	}
+ 
+ 	st->detect_enabled = rss_config_get_bool(cfg, "motion", "enabled", false);
++	if (rss_config_get_bool(cfg, "motion", "tc25_persondet_osd", false) &&
++	    strcmp(rss_config_get_str(cfg, "motion", "algorithm", ""), "tc25") == 0)
++		st->detect_enabled = false;
+ 	gethostname(st->hostname, sizeof(st->hostname));
+ 	st->hostname[sizeof(st->hostname) - 1] = '\0';
+ }

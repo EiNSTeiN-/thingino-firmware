@@ -1,0 +1,83 @@
+Subject: [PATCH] T31: expose native outline rectangles through the OSD HAL
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+--- a/include/raptor_hal.h
++++ b/include/raptor_hal.h
+@@ -436,6 +436,7 @@
+     RSS_OSD_PIC = 0,      /* RGBA picture */
+     RSS_OSD_COVER = 1,    /* solid color rectangle */
+     RSS_OSD_PIC_RMEM = 2, /* picture from reserved memory (T31+) */
++    RSS_OSD_RECT = 3,     /* native outline rectangle (T31) */
+ } rss_osd_type_t;
+ 
+ /* OSD region definition */
+@@ -451,7 +452,7 @@
+     const uint8_t *bitmap_data; /* BGRA, width*height*4 bytes */
+     rss_pixfmt_t bitmap_fmt;    /* must be RSS_PIXFMT_BGRA */
+ 
+-    /* COVER: fill color (BGRA) */
++    /* COVER or RECT color (BGRA) */
+     uint32_t cover_color;
+ 
+     /* Alpha blending */
+@@ -460,6 +461,7 @@
+     uint8_t bg_alpha;
+ 
+     int layer; /* z-order */
++    unsigned int line_width; /* RECT stroke width */
+ } rss_osd_region_t;
+ 
+ /* Sensor VIN type */
+--- a/src/hal_osd.c
++++ b/src/hal_osd.c
+@@ -30,6 +30,11 @@
+     case RSS_OSD_COVER:
+         return OSD_REG_COVER;
+ 
++#if defined(PLATFORM_T31)
++    case RSS_OSD_RECT:
++        return OSD_REG_RECT;
++#endif
++
+     case RSS_OSD_PIC_RMEM:
+ #if defined(PLATFORM_T31) || defined(HAL_EXTENDED_OSD)
+         return OSD_REG_PIC_RMEM;
+@@ -91,6 +96,14 @@
+         attr->data.coverData.color = region->cover_color;
+         break;
+ 
++#if defined(PLATFORM_T31)
++    case RSS_OSD_RECT:
++        attr->fmt = PIX_FMT_MONOWHITE;
++        attr->data.lineRectData.color = region->cover_color;
++        attr->data.lineRectData.linewidth = region->line_width;
++        break;
++#endif
++
+     default:
+         break;
+     }
+@@ -326,6 +339,10 @@
+         return RSS_OSD_PIC;
+     if (type == OSD_REG_COVER)
+         return RSS_OSD_COVER;
++#if defined(PLATFORM_T31)
++    if (type == OSD_REG_RECT)
++        return RSS_OSD_RECT;
++#endif
+ #if defined(PLATFORM_T31) || defined(HAL_EXTENDED_OSD)
+     if (type == OSD_REG_PIC_RMEM)
+         return RSS_OSD_PIC_RMEM;
+@@ -360,6 +377,11 @@
+         attr->bitmap_fmt = RSS_PIXFMT_BGRA;
+     } else if (attr->type == RSS_OSD_COVER) {
+         attr->cover_color = rgn_attr.data.coverData.color;
++#if defined(PLATFORM_T31)
++    } else if (attr->type == RSS_OSD_RECT) {
++        attr->cover_color = rgn_attr.data.lineRectData.color;
++        attr->line_width = rgn_attr.data.lineRectData.linewidth;
++#endif
+     }
+ 
+     return 0;

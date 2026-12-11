@@ -2057,6 +2057,22 @@ config RAPTOR_MOTION_TC25_PERSONDET_FALSE
 
 endchoice
 
+choice
+	prompt "tc25_persondet_osd (use the TC25 native PersonDet rectangles, default false)"
+	default RAPTOR_MOTION_TC25_PERSONDET_OSD_DEFAULT
+	depends on RAPTOR_ENV_IVS_DETECT = "y"
+
+config RAPTOR_MOTION_TC25_PERSONDET_OSD_DEFAULT
+	bool "default"
+
+config RAPTOR_MOTION_TC25_PERSONDET_OSD_TRUE
+	bool "true"
+
+config RAPTOR_MOTION_TC25_PERSONDET_OSD_FALSE
+	bool "false"
+
+endchoice
+
 config RAPTOR_MOTION_SENSITIVITY
 	string "sensitivity (move: 0-4, persondet: 0-5, default 3)"
 	default ""

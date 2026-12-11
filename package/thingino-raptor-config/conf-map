@@ -300,6 +300,7 @@ str webtorrent share_key RAPTOR_WEBTORRENT_SHARE_KEY
 bool motion enabled RAPTOR_MOTION_ENABLED
 str motion algorithm RAPTOR_MOTION_ALGORITHM
 bool motion tc25_persondet RAPTOR_MOTION_TC25_PERSONDET
+bool motion tc25_persondet_osd RAPTOR_MOTION_TC25_PERSONDET_OSD
 str motion sensitivity RAPTOR_MOTION_SENSITIVITY
 str motion grid RAPTOR_MOTION_GRID
 str motion cooldown_sec RAPTOR_MOTION_COOLDOWN_SEC

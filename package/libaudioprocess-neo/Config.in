@@ -9,3 +9,11 @@ config BR2_PACKAGE_LIBAUDIOPROCESS_NEO
 	  selected package also provides libaudioProcess.so.
 
 	  https://github.com/gtxaspec/libaudioProcess-neo
+
+config BR2_PACKAGE_LIBAUDIOPROCESS_NEO_SDK_HPF
+	bool "Use the T31 SDK fixed-point high-pass filter state"
+	depends on BR2_PACKAGE_LIBAUDIOPROCESS_NEO
+	depends on BR2_SOC_FAMILY = "t31"
+	help
+	  Use the SDK's 16-byte filter context and its selected Q12
+	  coefficients for microphone capture and speaker playback.

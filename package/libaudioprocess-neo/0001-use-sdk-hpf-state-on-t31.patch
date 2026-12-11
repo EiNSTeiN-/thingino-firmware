@@ -1,0 +1,104 @@
+Subject: [PATCH] hpf: honor the T31 SDK fixed-point state layout
+
+Select the SDK high-pass implementation for profiles with the verified
+T31 ABI. Reuse the coefficient pointer set by the SDK for its capture
+and playback rates and keep the history within its 16-byte context.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -18,9 +18,15 @@
+ TARGET_A = libaudioProcess.a
+ SRCDIR  = src
+ 
++# Select the SDK coefficient and state layout for compatible profiles.
++HPF_SOURCE = hpf.c
++ifeq ($(SDK_HPF),y)
++HPF_SOURCE = hpf-sdk.c
++endif
++
+ # Our modules
+ MOD_SRC = $(addprefix $(SRCDIR)/, \
+-	aec.c agc.c ns.c hpf.c lpf.c \
++	aec.c agc.c ns.c $(HPF_SOURCE) lpf.c \
+ 	howling.c drc.c eq.c drc_eq.c biquad.c config.c)
+ 
+ # WebRTC AEC
+diff --git a/src/hpf-sdk.c b/src/hpf-sdk.c
+new file mode 100644
+--- /dev/null
++++ b/src/hpf-sdk.c
+@@ -0,0 +1,71 @@
++/* SPDX-License-Identifier: MIT */
++#include <stdint.h>
++#include <string.h>
++
++#include "audio_process.h"
++
++/*
++ * The T31 SDK supplies four output history words, two input history
++ * words and a pointer to its five Q12 coefficients, in that order.
++ * The output history keeps the high and fractional parts separately.
++ */
++void audio_process_hpf_create(int16_t *state_x, int16_t *state_y,
++			      int16_t init_x, int16_t init_y,
++			      int count_x, int count_y)
++{
++	for (int i = 0; i < count_x; ++i)
++		state_x[i] = init_x;
++	for (int i = 0; i < count_y; ++i)
++		state_y[i] = init_y;
++}
++
++int audio_process_hpf_process(int16_t *state, int16_t *data, int num_samples)
++{
++	const int16_t *coefficients;
++
++	if (!state || !data)
++		return -1;
++	if (num_samples <= 0)
++		return 0;
++	memcpy(&coefficients, state + 6, sizeof(coefficients));
++	if (!coefficients)
++		return -1;
++
++	int32_t b0 = coefficients[0], b1 = coefficients[1], b2 = coefficients[2];
++	int32_t a1 = coefficients[3], a2 = coefficients[4];
++	int16_t y1_hi = state[0], y1_lo = state[1];
++	int16_t y2_hi = state[2], y2_lo = state[3];
++	int16_t x1 = state[4], x2 = state[5];
++
++	for (int i = 0; i < num_samples; ++i) {
++		int16_t input = data[i];
++		int64_t fraction = ((int64_t)a1 * y1_lo + (int64_t)a2 * y2_lo) >> 15;
++		int64_t filtered = 2 * (fraction + (int64_t)a1 * y1_hi + (int64_t)a2 * y2_hi)
++			+ (int64_t)b0 * input + (int64_t)b1 * x1 + (int64_t)b2 * x2;
++		int64_t rounded = (filtered + 2048) >> 12;
++
++		x2 = x1;
++		x1 = input;
++		y2_hi = y1_hi;
++		y2_lo = y1_lo;
++		y1_hi = (int16_t)(filtered >> 13);
++		y1_lo = (int16_t)((filtered - (int64_t)y1_hi * 8192) * 4);
++		if (rounded > INT16_MAX)
++			rounded = INT16_MAX;
++		if (rounded < INT16_MIN)
++			rounded = INT16_MIN;
++		data[i] = (int16_t)rounded;
++	}
++
++	state[0] = y1_hi;
++	state[1] = y1_lo;
++	state[2] = y2_hi;
++	state[3] = y2_lo;
++	state[4] = x1;
++	state[5] = x2;
++	return 0;
++}
++
++void audio_process_hpf_free(void)
++{
++}

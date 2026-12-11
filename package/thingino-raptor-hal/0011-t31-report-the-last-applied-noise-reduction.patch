@@ -1,0 +1,63 @@
+Subject: [PATCH] T31: report the last applied noise reduction strength
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+--- a/src/hal_isp.c
++++ b/src/hal_isp.c
+@@ -1286,33 +1286,36 @@
+ /* ================================================================
+  * SINTER / TEMPER / DEFOG / DPC / DRC STRENGTH GETTERS
+  *
+- * T31 has GetSinterStrength/GetTemperStrength but they
+- * are not in all header versions. The HAL returns NOTSUP
+- * for platforms that lack the getter.
+- *
+- * Gen3 uses GetModule_Ratio instead.
+- * ================================================================ */
++ * T31's libimp has setters for spatial and temporal noise reduction.
++ * Report the last successful HAL write from the running-mode replay
++ * record. The record belongs to the primary sensor for these getters.
++ * ================================================================ */
++
++static int hal_isp_get_nr_strength(const rss_hal_ctx_t *ctx, hal_tune_key_t key, uint8_t *val)
++{
++    if (!val)
++        return RSS_ERR_INVAL;
++
++#if defined(PLATFORM_T31)
++    if (ctx && (ctx->tune[0].set & (1u << key))) {
++        *val = hal_clamp_u8(ctx->tune[0].val[key]);
++        return RSS_OK;
++    }
++#else
++    (void)ctx;
++    (void)key;
++#endif
++    return RSS_ERR_NOTSUP;
++}
+ 
+ int hal_isp_get_sinter_strength(void *ctx, uint8_t *val)
+ {
+-    (void)ctx;
+-    if (!val)
+-        return RSS_ERR_INVAL;
+-
+-    /* No getter API available on any generation for sinter strength */
+-    (void)val;
+-    return RSS_ERR_NOTSUP;
++    return hal_isp_get_nr_strength(ctx, HAL_TUNE_SINTER, val);
+ }
+ 
+ int hal_isp_get_temper_strength(void *ctx, uint8_t *val)
+ {
+-    (void)ctx;
+-    if (!val)
+-        return RSS_ERR_INVAL;
+-
+-    /* No getter API available on any generation for temper strength */
+-    (void)val;
+-    return RSS_ERR_NOTSUP;
++    return hal_isp_get_nr_strength(ctx, HAL_TUNE_TEMPER, val);
+ }
+ 
+ int hal_isp_get_defog_strength(void *ctx, uint8_t *val)

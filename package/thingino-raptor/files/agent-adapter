@@ -287,8 +287,7 @@ agent_ctl() {
 	esac
 }
 
-# Sinter/temper strength exist only on T20-T31; the HAL reports them as not
-# supported on later SoCs.
+# Sinter and temper strength exist on T20 through T31.
 agent_has_nr() {
 	[ -n "$AGENT_SOC_FAMILY" ] || AGENT_SOC_FAMILY=$(soc -f 2>/dev/null)
 	case "$AGENT_SOC_FAMILY" in
@@ -297,9 +296,19 @@ agent_has_nr() {
 	return 1
 }
 
-# rvd applies 128 when raptor.conf leaves sinter/temper unset.
 agent_image_nr() {
 	agent_has_nr || return 0
+	if [ "$AGENT_SOC_FAMILY" = t31 ]; then
+		_nr_isp=$(agent_isp_json)
+		if [ "$(agent_json_string_field nr_source "$_nr_isp")" = last-set ]; then
+			_nr=$(agent_json_number_field "$1" "$_nr_isp")
+			if [ -n "$_nr" ]; then
+				printf '%s' "$_nr"
+				return 0
+			fi
+		fi
+	fi
+	# Raptor uses 128 when the corresponding saved setting is absent.
 	_nr=$(agent_config_get image "$1")
 	printf '%s' "${_nr:-128}"
 }

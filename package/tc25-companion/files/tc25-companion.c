@@ -15,7 +15,14 @@
 #define READY_DATA_SIZE 6
 #define READY_REPLY_MIN (READY_DATA_SIZE + 4)
 #define READY_TIMEOUT_MS (501 * 50)
+#define PIR_STARTUP_WAIT_MS 675 /* Stock sent its first PIR request about 0.67 s after READY. */
+#define STOCK_PIR_MODE 3U
 #define WIFI_POWER_OFF_SECONDS 2
+
+struct uart_reply {
+	uint8_t bytes[UINT8_MAX];
+	size_t received;
+};
 
 static int serial_setup(int fd)
 {
@@ -90,22 +97,23 @@ static int send_frame(int fd, const uint8_t *frame, size_t length, int64_t deadl
 	return 0;
 }
 
-static int ready_response(const uint8_t *reply, size_t length)
+static uint8_t frame_xor(const uint8_t *frame, size_t length)
 {
 	uint8_t bcc = 0;
 
-	if (reply[0] != 0x7b || reply[1] != length || reply[2] != 0x9d)
-		return 0;
 	for (size_t i = 0; i < length; i++)
-		bcc ^= reply[i];
-	return bcc == 0xff;
+		bcc ^= frame[i];
+	return bcc;
 }
 
-static int read_ready(int fd, uint8_t *data, int64_t deadline)
+static int ready_response(const uint8_t *reply, size_t length)
 {
-	uint8_t reply[UINT8_MAX];
-	size_t received = 0;
+	return reply[0] == 0x7b && reply[1] == length && reply[2] == 0x9d &&
+	       frame_xor(reply, length) == 0xff;
+}
 
+static int read_ready(int fd, struct uart_reply *reply, uint8_t *data, int64_t deadline)
+{
 	while (wait_for_port(fd, POLLIN, deadline) == 0) {
 		uint8_t bytes[32];
 		ssize_t count = read(fd, bytes, sizeof(bytes));
@@ -118,15 +126,15 @@ static int read_ready(int fd, uint8_t *data, int64_t deadline)
 			return -1;
 		}
 		for (ssize_t i = 0; i < count; i++) {
-			if (received == sizeof(reply)) {
-				received--;
-				memmove(reply, reply + 1, received);
+			if (reply->received == sizeof(reply->bytes)) {
+				reply->received--;
+				memmove(reply->bytes, reply->bytes + 1, reply->received);
 			}
-			reply[received++] = bytes[i];
-			for (size_t start = 0; start + READY_REPLY_MIN <= received; start++) {
-				if (!ready_response(reply + start, received - start))
+			reply->bytes[reply->received++] = bytes[i];
+			for (size_t start = 0; start + READY_REPLY_MIN <= reply->received; start++) {
+				if (!ready_response(reply->bytes + start, reply->received - start))
 					continue;
-				memcpy(data, reply + start + 3, READY_DATA_SIZE);
+				memcpy(data, reply->bytes + start + 3, READY_DATA_SIZE);
 				return 0;
 			}
 		}
@@ -134,15 +142,48 @@ static int read_ready(int fd, uint8_t *data, int64_t deadline)
 	return -1;
 }
 
-static int ready_probe(int fd, int64_t deadline)
+static int configure_pir(int fd, int64_t deadline)
+{
+	uint8_t frame[] = {0x7b, 6, 0x94, 1, STOCK_PIR_MODE, 0};
+	frame[sizeof(frame) - 1] = 0xff ^ frame_xor(frame, sizeof(frame) - 1);
+	if (send_frame(fd, frame, sizeof(frame), deadline) < 0 || tcdrain(fd) < 0) {
+		perror("companion PIR setup");
+		return -1;
+	}
+	printf("PIR mode %u requested\n", STOCK_PIR_MODE);
+	return 0;
+}
+
+static int ready_probe(int fd, int64_t start, int boot)
 {
 	static const uint8_t request[] = {0x7b, 0x04, 0xee, 0x6e};
+	struct uart_reply reply = {0};
 	uint8_t data[READY_DATA_SIZE];
+	int64_t deadline = start + READY_TIMEOUT_MS;
+	int64_t ready_deadline = boot ? start + PIR_STARTUP_WAIT_MS : deadline;
 
-	if (send_frame(fd, request, sizeof(request), deadline) < 0 || read_ready(fd, data, deadline) < 0)
+	if (send_frame(fd, request, sizeof(request), deadline) < 0) {
+		perror("companion READY");
 		return -1;
+	}
+	int result = read_ready(fd, &reply, data, ready_deadline);
+	if (result < 0 && errno == ETIMEDOUT && boot) {
+		// Stock applies its PIR default when the companion has yet to reply.
+		if (configure_pir(fd, deadline) < 0)
+			return -1;
+		boot = 0;
+		result = read_ready(fd, &reply, data, deadline);
+	}
+	if (result < 0) {
+		perror("companion READY");
+		return -1;
+	}
 	printf("READY response %02x %02x %02x %02x %02x %02x\n",
 	       data[0], data[1], data[2], data[3], data[4], data[5]);
+
+	// Revision 2 requires an exact PIR mode report, absent from its READY reply.
+	if (boot && ((data[0] & 3) != 1 || data[4] == 2))
+		return configure_pir(fd, deadline);
 	return 0;
 }
 
@@ -163,9 +204,10 @@ static int wifi_cycle(int fd, int64_t deadline)
 int main(int argc, char **argv)
 {
 	int cycle = argc == 2 && strcmp(argv[1], "wifi-cycle") == 0;
+	int boot = argc == 2 && strcmp(argv[1], "boot") == 0;
 
-	if (argc != 1 && !cycle) {
-		fprintf(stderr, "Usage: tc25-companion [wifi-cycle]\n");
+	if (argc != 1 && !boot && !cycle) {
+		fprintf(stderr, "Usage: tc25-companion [boot|wifi-cycle]\n");
 		return 2;
 	}
 
@@ -180,11 +222,16 @@ int main(int argc, char **argv)
 		perror(UART);
 	} else {
 		int64_t start = monotonic_ms();
-		int64_t deadline = start + READY_TIMEOUT_MS;
-		if (start < 0 || (cycle ? wifi_cycle(fd, deadline) : ready_probe(fd, deadline)) < 0)
-			perror(cycle ? "companion Wi-Fi power" : "companion READY");
-		else
-			status = 0;
+		if (start < 0) {
+			perror("companion startup clock");
+		} else if (cycle) {
+			if (wifi_cycle(fd, start + READY_TIMEOUT_MS) < 0)
+				perror("companion Wi-Fi power");
+			else
+				status = 0;
+		} else {
+			status = ready_probe(fd, start, boot) < 0;
+		}
 	}
 	close(fd);
 	return status;

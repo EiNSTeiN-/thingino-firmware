@@ -1,0 +1,441 @@
+Subject: [PATCH 2/2] HiChannel: use Ingenic MSC1 and an explicit GPIO IRQ
+
+Request the board sideband pin and use the Ingenic manual card detect API.
+
+Release the IRQ, SDIO function and allocations on failure or unload.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/main.c b/main.c
+--- a/main.c
++++ b/main.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ /* 头文件包含 */
++#include <linux/gpio.h>
+ #include <linux/module.h>
+ #include "hi_types_base.h"
+ #include "oam_ext_if.h"
+@@ -21,7 +22,8 @@
+ 
+ /* WLAN_GPIO_INT */
+ int hi_rk_irq_gpio = -1;
+-module_param(hi_rk_irq_gpio, int, S_IRUGO);
++module_param_named(irq_gpio, hi_rk_irq_gpio, int, 0444);
++MODULE_PARM_DESC(irq_gpio, "Required: GPIO number of the Hi3861L sideband IRQ");
+ 
+ /* 函数定义 */
+ /* insmod hichannel.ko 入口函数 */
+@@ -30,6 +32,9 @@
+     hi_s32 ret;
+     oam_warning_log0("hichannel 2021-06-11 18:00:00");
+ 
++    if (!gpio_is_valid(hi_rk_irq_gpio))
++        return -EINVAL;
++
+     ret = oal_netlink_init();
+     if (ret != HI_SUCCESS) {
+         oam_error_log1("wlan_init:: oal_netlink_init FAILED[%d]", ret);
+@@ -51,7 +56,8 @@
+     ret = netdev_register();
+     if (ret != HI_SUCCESS) {
+         oam_error_log0("wlan_init:: netdev_register failed");
+-        return ret;
++        hcc_adapt_exit();
++        goto hcc_host_init_fail;
+     }
+ 
+     oam_warning_log0("wlan drv insmod SUCCESSFULLY");
+@@ -62,7 +68,7 @@
+ oam_main_init_fail:
+     oal_netlink_deinit();
+ fail:
+-    return -HI_FAILURE;
++    return ret < 0 ? ret : -EIO;
+ }
+ 
+ /* rmmdo hichannel.ko 入口函数 */
+diff --git a/sdio/sdio_host.c b/sdio/sdio_host.c
+--- a/sdio/sdio_host.c
++++ b/sdio/sdio_host.c
+@@ -25,12 +25,7 @@
+ #include <linux/sched.h>
+ #endif
+ 
+-#if 0
+-#if (_PRE_OS_PLATFORM == _PRE_PLATFORM_JZ)
+ #include <mach/jzmmc.h>
+-#include <soc/gpio.h>
+-#endif
+-#endif
+ 
+ #ifdef __cplusplus
+ #if __cplusplus
+@@ -84,26 +79,6 @@
+     return g_hi_sdio_;
+ }
+ 
+-oal_channel_stru *oal_sdio_alloc(struct sdio_func *func)
+-{
+-    oal_channel_stru* hi_sdio = HI_NULL;
+-    if (func == HI_NULL) {
+-        oam_error_log0("oal_sdio_alloc: func null!\n");
+-        return HI_NULL;
+-    }
+-
+-    hi_sdio = oal_get_sdio_default_handler();
+-    if (hi_sdio == HI_NULL) {
+-        oam_error_log0("Failed to alloc hi_sdio!\n");
+-        return HI_NULL;
+-    }
+-
+-    hi_sdio->func           = func;
+-    sdio_set_drvdata(func, hi_sdio);
+-
+-    return hi_sdio;
+-}
+-
+ hi_void oal_disable_sdio_state(oal_channel_stru *hi_sdio, hi_u32 mask)
+ {
+     hi_u32 old_state;
+@@ -728,30 +703,8 @@
+     sdio_release_host(func);
+ }
+ 
+-hi_void sdio_card_detect_change(hi_s32 sdio_dev_num)
+-{
+-#if 0
+-#if (_PRE_OS_PLATFORM == _PRE_PLATFORM_HISILICON)
+-    hisi_sdio_rescan(sdio_dev_num);
+-#elif (_PRE_OS_PLATFORM == _PRE_PLATFORM_JZ)
+-    jzmmc_manual_detect(sdio_dev_num, 1);
+-#endif
+-#else
+-	printk("call rockchip carddetect api\n");
+-	//rockchip_wifi_set_carddetect(0);
+-	//rockchip_wifi_power(0);
+-	//msleep(50);
+-	//rockchip_wifi_power(1);
+-	msleep(100);
+-	//rockchip_wifi_set_carddetect(1);
+-#endif
+-}
++static void oal_sdio_interrupt_unregister(oal_channel_stru *hi_sdio);
+ 
+-hi_s32 oal_sdio_detectcard_to_core(hi_s32 sdio_dev_num)
+-{
+-    sdio_card_detect_change(sdio_dev_num);
+-    return HI_SUCCESS;
+-}
+ static hi_void oal_sdio_remove(struct sdio_func *func)
+ {
+     oal_channel_stru *hi_sdio = HI_NULL;
+@@ -766,8 +719,12 @@
+         return;
+     }
+ 
++    oal_sdio_interrupt_unregister(hi_sdio);
++    oal_kthread_stop(hi_sdio->rx_handle);
++    hi_sdio->rx_handle = NULL;
+     oal_sdio_dev_deinit(hi_sdio);
+     sdio_set_drvdata(func, NULL);
++    hi_sdio->func = NULL;
+     oam_error_log0("Hisilicon connectivity sdio driver has been removed.");
+ }
+ 
+@@ -1049,107 +1006,79 @@
+     return IRQ_HANDLED;
+ }
+ 
+-int oal_sdio_interrupt_register(oal_channel_stru *hi_sdio)
++static int oal_sdio_interrupt_register(oal_channel_stru *hi_sdio)
+ {
+-    int ret;
+     int irq;
+-#if 0
+-#if 0
+-#if(_PRE_OS_PLATFORM == _PRE_PLATFORM_JZ)
+-    jz_gpio_set_func(WLAN_GPIO_INT, GPIO_INT_RE);
+-#elif (_PRE_OS_PLATFORM == _PRE_PLATFORM_HISILICON)
+-    void __iomem *io_mux_base;
+-    io_mux_base = ioremap(0x112C0054, 0x04);
+-    gpio_reg_writel(io_mux_base, 0x1A00);
+-    iounmap(io_mux_base);
+-#endif
+-#else
+-	if(!gpio_is_valid(WLAN_GPIO_INT))
+-		printk("gpio%d is invalid! \n",WLAN_GPIO_INT);
+-	else
+-		printk("===> gpio%d is available! \n",WLAN_GPIO_INT);
+-#endif
+-    ret = gpio_request_one(WLAN_GPIO_INT, GPIOF_IN, PROC_NAME_GPIO_WLAN_WAKEUP_HOST);
+-    if (ret) {
+-        goto gpio_request_one_fail;
+-    }
++    int ret;
+ 
+-    irq = gpio_to_irq(WLAN_GPIO_INT);
+-#else
+-    irq = gpio_to_irq(hi_rk_irq_gpio);
+-#endif
++    ret = gpio_request_one(hi_rk_irq_gpio, GPIOF_IN, "hichannel-irq");
++    if (ret)
++        return ret;
+ 
+-    hi_sdio->ul_wlan_irq = irq;
++    irq = gpio_to_irq(hi_rk_irq_gpio);
++    if (irq < 0) {
++        ret = irq;
++        goto free_gpio;
++    }
+ 
+-    sema_init(&hi_sdio->rx_sema, 0);
++    ret = request_irq(irq, oal_gpio_isr, IRQF_NO_SUSPEND | IRQF_TRIGGER_RISING,
++                      "hichannel", hi_sdio);
++    if (ret)
++        goto free_gpio;
+ 
+-    ret = request_irq(irq, oal_gpio_isr, IRQF_NO_SUSPEND |
+-        IRQF_TRIGGER_RISING, "wifi_gpio_intr", hi_sdio); /* | IRQF_DISABLED */
+-    if (ret < 0) {
+-        return ret;
+-    }
++    hi_sdio->ul_wlan_irq = irq;
++    return 0;
+ 
+-    disable_irq(irq);
+-    enable_irq(irq);
+-    return HI_SUCCESS;
+-#if 0
+-gpio_request_one_fail:
+-    return HI_FAILURE;
+-#endif
++free_gpio:
++    gpio_free(hi_rk_irq_gpio);
++    return ret;
+ }
+ 
+ static void oal_sdio_interrupt_unregister(oal_channel_stru *hi_sdio)
+ {
+-    disable_irq_nosync(hi_sdio->ul_wlan_irq);
+     free_irq(hi_sdio->ul_wlan_irq, hi_sdio);
+-#if 0
+-    gpio_free(WLAN_GPIO_INT);
+-#endif
+-    return;
++    gpio_free(hi_rk_irq_gpio);
+ }
+ 
+ static hi_s32 oal_sdio_probe(struct sdio_func *func, const struct sdio_device_id *ids)
+ {
+-    oal_channel_stru *hi_sdio = HI_NULL;
++    oal_channel_stru *hi_sdio = oal_get_sdio_default_handler();
+     int ret;
+ 
+-    if (func == HI_NULL || func->card == HI_NULL || func->card->host == HI_NULL || (!ids)) {
+-        oam_error_log0("oal_sdio_probe:func func->card->host ids null\n");
+-        return -OAL_EFAIL;
+-    }
++    if (!hi_sdio || func->num != 1)
++        return -ENODEV;
++    if (hi_sdio->func)
++        return -EBUSY;
+ 
+-    hi_sdio = oal_sdio_alloc(func);
+-    if (hi_sdio == HI_NULL) {
+-        oam_error_log0("failed to alloc hi_sdio!\n");
+-        goto failed_sdio_alloc;
+-    }
++    hi_sdio->func = func;
++    sdio_set_drvdata(func, hi_sdio);
++    sema_init(&hi_sdio->rx_sema, 0);
++
++    ret = oal_sdio_dev_init(hi_sdio);
++    if (ret)
++        goto clear_drvdata;
+ 
+-    /* 注册GPIO中断 */
+     ret = oal_sdio_interrupt_register(hi_sdio);
+-    if (ret < 0) {
+-        goto failed_sdio_dev_init;
+-    }
++    if (ret)
++        goto deinit_func;
+ 
+     ret = sdio_start_gpio_thread(hi_sdio);
+-    if (ret < 0) {
+-        goto failed_sdio_start_thread_fail;
+-    }
+-
+-    oal_disable_sdio_state(hi_sdio, OAL_SDIO_ALL);
+-
+-    if (oal_sdio_dev_init(hi_sdio) != HI_SUCCESS) {
+-        oam_error_log0("sdio dev init failed!\n");
+-        goto failed_sdio_start_thread_fail;
++    if (ret != HI_SUCCESS) {
++        ret = -EIO;
++        goto free_irq_gpio;
+     }
+ 
+     oal_complete(&g_sdio_driver_complete);
+-    return HI_SUCCESS;
+-failed_sdio_start_thread_fail:
++    return 0;
++
++free_irq_gpio:
+     oal_sdio_interrupt_unregister(hi_sdio);
+-failed_sdio_dev_init:
+-    oal_free(hi_sdio);
+-failed_sdio_alloc:
+-    return -OAL_EFAIL;
++deinit_func:
++    oal_sdio_dev_deinit(hi_sdio);
++clear_drvdata:
++    sdio_set_drvdata(func, NULL);
++    hi_sdio->func = NULL;
++    return ret;
+ }
+ 
+ static const struct dev_pm_ops oal_sdio_pm_ops = {
+@@ -1169,50 +1098,32 @@
+     }
+ };
+ 
+-hi_s32 oal_sdio_func_probe(oal_channel_stru *hi_sdio, hi_s32 sdio_dev_num)
++static int oal_sdio_func_probe(int sdio_dev_num)
+ {
+-    hi_s32 ret;
+-    hi_s32 times = SDIO_PROBLE_TIMES;
+-    if (hi_sdio == HI_NULL) {
+-        return -OAL_EFAIL;
+-    }
++    int ret;
++
+     oal_init_completion(&g_sdio_driver_complete);
+-    ret = oal_sdio_detectcard_to_core(sdio_dev_num);
+-    if (ret) {
+-        oam_error_log1("fail to detect sdio card, ret=%d\n", ret);
+-        goto failed_sdio_reg;
+-    }
+     ret = sdio_register_driver(&oal_sdio_driver);
+-    if (ret) {
+-        oam_error_log1("register sdio driver Failed ret=%d\n", ret);
+-        goto failed_sdio_reg;
+-    }
+-
+-    do {
+-        if (oal_wait_for_completion_timeout(&g_sdio_driver_complete, TIMEOUT_MUTIPLE_10 * HZ) != 0) {
+-            break;
+-        }
++    if (ret)
++        return ret;
+ 
+-        ret = oal_sdio_detectcard_to_core(sdio_dev_num);
+-        if (ret) {
+-            oam_error_log1("fail to detect sdio card, ret=%d\n", ret);
+-            break;
+-        }
+-    } while (--times > 0);
++    ret = jzmmc_manual_detect(sdio_dev_num, 1);
++    if (ret)
++        goto unregister_driver;
++
++    if (oal_wait_for_completion_timeout(&g_sdio_driver_complete,
++                                        TIMEOUT_MUTIPLE_10 * HZ))
++        return 0;
+ 
+-    if (times <= 0) {
+-        oam_error_log0("hisi sdio load sucuess, sdio enum done.\n");
+-        goto failed_sdio_enum;
+-    }
++    pr_err("hichannel: no Hi3861L SDIO function after MSC%d rescan\n", sdio_dev_num);
++    ret = -ENODEV;
++    sdio_unregister_driver(&oal_sdio_driver);
++    jzmmc_manual_detect(sdio_dev_num, 0);
++    return ret;
+ 
+-    oal_sdio_claim_host(hi_sdio->func);
+-    oal_disable_sdio_state(hi_sdio, OAL_SDIO_ALL);
+-    oal_sdio_release_host(hi_sdio->func);
+-    return HI_SUCCESS;
+-failed_sdio_enum:
++unregister_driver:
+     sdio_unregister_driver(&oal_sdio_driver);
+-failed_sdio_reg:
+-    return -OAL_EFAIL;
++    return ret;
+ }
+ 
+ hi_void oal_sdio_credit_info_init(oal_channel_stru *hi_sdio)
+@@ -1271,12 +1182,14 @@
+     hi_sdio->bus_data = (hi_void*)hcc_handler;
+ 
+     if (oal_sdio_transfer_register(hi_sdio, bus_ops) != HI_SUCCESS) {
+-        goto failed_sdio_align_buff_fail;
++        goto failed_transfer_register;
+     }
+ 
+     g_hi_sdio_ = hi_sdio;
+ 
+     return hi_sdio;
++failed_transfer_register:
++    oal_free(hi_sdio->sdio_align_buff);
+ failed_sdio_align_buff_fail:
+     oal_free(hi_sdio->scatt_info[SDIO_WRITE].sglist);
+     hi_sdio->scatt_info[SDIO_WRITE].sglist = HI_NULL;
+@@ -1302,6 +1215,9 @@
+ 
+ hi_void  oal_sdio_exit_module(oal_channel_stru *hi_sdio)
+ {
++    oal_free(hi_sdio->sdio_align_buff);
++    oal_free(hi_sdio->scatt_info[SDIO_WRITE].sglist);
++    oal_free(hi_sdio->scatt_info[SDIO_READ].sglist);
+     oal_free(hi_sdio->tx_buf);
+     oal_free(hi_sdio->rx_buf);
+     oal_free(hi_sdio->sdio_extend);
+@@ -1323,29 +1239,26 @@
+         return HI_FAILURE;
+     }
+ 
+-    ret = oal_sdio_func_probe(hi_sdio, sdio_dev_num);
++    ret = oal_sdio_func_probe(sdio_dev_num);
+     if (ret != HI_SUCCESS) {
+         oam_error_log1("regeste_sdio_drv:: oal_sdio_func_probe failed", ret);
+         goto oal_sdio_func_probe_fail;
+     }
+ 
+-    oal_enable_sdio_state(hi_sdio, OAL_SDIO_ALL);
++    hi_sdio->controller = sdio_dev_num;
+ 
+     hcc_handler->hi_channel = (hi_void*)hi_sdio;
+ 
+     return HI_SUCCESS;
+ oal_sdio_func_probe_fail:
+-    oal_free(hi_sdio);
++    oal_sdio_exit_module(hi_sdio);
+     return HI_FAILURE;
+ }
+ 
+ hi_void oal_sdio_exit(oal_channel_stru *hi_sdio)
+ {
+-    oal_disable_sdio_state(hi_sdio, OAL_SDIO_ALL);
+-    oal_sdio_interrupt_unregister(hi_sdio);
+-    oal_kthread_stop(hi_sdio->rx_handle);
+-    up(&hi_sdio->rx_sema);
+     sdio_unregister_driver(&oal_sdio_driver);
++    jzmmc_manual_detect(hi_sdio->controller, 0);
+     oal_sdio_exit_module(hi_sdio);
+ }
+ 
+diff --git a/sdio/sdio_host.h b/sdio/sdio_host.h
+--- a/sdio/sdio_host.h
++++ b/sdio/sdio_host.h
+@@ -189,6 +189,7 @@
+     struct hcc_bus_ops     *bus_ops;
+     hi_u32                  func1_int_mask;
+     unsigned long           ul_wlan_irq;
++    int                     controller;
+     hi_u8*                  rx_buf;
+     hi_u8*                  tx_buf;
+     oal_kthread_stru*       rx_handle;

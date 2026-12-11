@@ -1,0 +1,167 @@
+Subject: [PATCH 1/2] HiChannel: support the Ingenic 3.10 kernel
+
+Use the Linux 3.10 timer, wakeup and network APIs.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+--- a/hcc/hcc_host.c
++++ b/hcc/hcc_host.c
+@@ -762,7 +762,6 @@
+ {
+     hcc_handler_stru *hcc_handler = hcc_host_get_handler();
+     if (hcc_handler == HI_NULL) {
+-        hcc_handler->hcc_transer_info.hcc_timer_status = TIMER_STOP;
+         return;
+     }
+     hcc_handler->hcc_transer_info.hcc_timer_status = TIMER_RUNING;
+@@ -782,6 +781,16 @@
+     }
+     hcc_handler->hcc_transer_info.hcc_timer_status = TIMER_STOP;
+ }
++
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 15, 0)
++#define HCC_TX_TIMER_CALLBACK hcc_trig_tx_sched
++#else
++static void hcc_trig_tx_sched_legacy(unsigned long timer)
++{
++    hcc_trig_tx_sched((oal_timer_list_stru *)timer);
++}
++#define HCC_TX_TIMER_CALLBACK hcc_trig_tx_sched_legacy
++#endif
+ 
+ static hcc_unc_struc* hcc_alloc_unc_buf(hi_s32 len, hcc_stru_type type)
+ {
+@@ -856,8 +865,8 @@
+ 
+     /* tx线程防呆 */
+     oal_timer_init(&hcc_handler->hcc_transer_info.hcc_timer, HCC_TRIG_TX_SCHED_TIMEOUT,
+-        hcc_trig_tx_sched,
+-        (uintptr_t)hcc_handler);
++        HCC_TX_TIMER_CALLBACK,
++        (uintptr_t)&hcc_handler->hcc_transer_info.hcc_timer);
+     oal_timer_add(&hcc_handler->hcc_transer_info.hcc_timer);
+     hcc_handler->hcc_transer_info.hcc_timer_status = TIMER_ADD;
+ 
+--- a/main.c
++++ b/main.c
+@@ -82,7 +82,9 @@
+ 
+ module_init(wlan_init);
+ module_exit(wlan_deinit);
++#ifdef MODULE_IMPORT_NS
+ MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
++#endif
+ 
+ #ifdef __cplusplus
+ #if __cplusplus
+--- a/oal/oal_net.h
++++ b/oal/oal_net.h
+@@ -10,6 +10,7 @@
+ 
+ /* 头文件包含 */
+ #include <linux/netdevice.h>
++#include <linux/version.h>
+ #include <linux/kernel.h>
+ #include <net/iw_handler.h>
+ #include <linux/skbuff.h>
+@@ -35,7 +36,11 @@
+ #define oal_netif_running(net_dev)  netif_running(net_dev)
+ 
+ //#define oal_netdevice_destructor(_pst_dev) ((_pst_dev)->destructor)
++#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 12, 0)
++#define oal_netdevice_destructor(_pst_dev) ((_pst_dev)->destructor)
++#else
+ #define oal_netdevice_destructor(_pst_dev) ((_pst_dev)->priv_destructor)
++#endif
+ #define oal_netdevice_qdisc(_pst_dev, pst_val) ((_pst_dev)->qdisc = (pst_val))
+ #define oal_netdevice_ifalias(_pst_dev) ((_pst_dev)->ifalias)
+ #define oal_netdevice_watchdog_timeo(_pst_dev) ((_pst_dev)->watchdog_timeo)
+--- a/oal/oal_thread.h
++++ b/oal/oal_thread.h
+@@ -21,8 +21,11 @@
+ #include <linux/kthread.h>
+ #include "oal_util.h"
+ #include "oam_ext_if.h"
++#include <linux/version.h>
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+ #include <uapi/linux/sched/types.h>
+ #include <linux/sched/signal.h>
++#endif
+ 
+ #ifdef __cplusplus
+ #if __cplusplus
+--- a/oal/oal_timer.h
++++ b/oal/oal_timer.h
+@@ -10,6 +10,7 @@
+ 
+ /* 头文件包含 */
+ #include <linux/timer.h>
++#include <linux/version.h>
+ #include "hcc_host.h"
+ 
+ #ifdef __cplusplus
+@@ -22,7 +23,11 @@
+ typedef struct timer_list              oal_timer_list_stru;
+ 
+ //typedef void (*oal_timer_func)(unsigned long);
+-typedef void (*oal_timer_func)(struct timer_list  *);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 15, 0)
++typedef void (*oal_timer_func)(struct timer_list *);
++#else
++typedef void (*oal_timer_func)(unsigned long);
++#endif
+ 
+ /*****************************************************************************
+   10 函数声明
+@@ -41,7 +46,11 @@
+     //pst_timer->function = p_func;
+     //pst_timer->data = ui_arg;
+ 
+-    timer_setup(pst_timer,p_func,0);
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 15, 0)
++    timer_setup(pst_timer, p_func, 0);
++#else
++    setup_timer(pst_timer, p_func, ui_arg);
++#endif
+     pst_timer->expires = jiffies + msecs_to_jiffies(ul_delay);
+ 
+ }
+--- a/oal/oal_wait.h
++++ b/oal/oal_wait.h
+@@ -11,6 +11,7 @@
+ /*****************************************************************************
+   1 其他头文件包含
+ *****************************************************************************/
++#include <linux/version.h>
+ #include <linux/wait.h>
+ #include <linux/sched.h>
+ 
+@@ -24,7 +25,11 @@
+   2 STRUCT定义
+ *****************************************************************************/
+ //typedef wait_queue_t         oal_wait_queue_stru;
+-typedef wait_queue_entry_t         oal_wait_queue_stru;
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 13, 0)
++typedef wait_queue_entry_t   oal_wait_queue_stru;
++#else
++typedef wait_queue_t         oal_wait_queue_stru;
++#endif
+ typedef wait_queue_head_t    oal_wait_queue_head_stru;
+ 
+ /*****************************************************************************
+--- a/sdio/sdio_host.c
++++ b/sdio/sdio_host.c
+@@ -18,8 +18,12 @@
+ #include <linux/pm_runtime.h>
+ #include <linux/mmc/sdio.h>
+ #include <linux/scatterlist.h>
++#include <linux/version.h>
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0)
+ #include <linux/sched/clock.h>
+-#include <linux/rfkill-wlan.h>
++#else
++#include <linux/sched.h>
++#endif
+ 
+ #if 0
+ #if (_PRE_OS_PLATFORM == _PRE_PLATFORM_JZ)

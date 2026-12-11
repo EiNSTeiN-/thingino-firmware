@@ -1,0 +1,8 @@
+config BR2_PACKAGE_TC25_HICHANNEL
+	bool "UbiA TC25 HiChannel SDIO module"
+	depends on BR2_LINUX_KERNEL
+	depends on BR2_PACKAGE_TC25_COMPANION
+	depends on BR2_PACKAGE_THINGINO_KOPT_MMC_BUILTIN
+	help
+	  Build the Hi3861L host driver for the TC25's one-bit MSC1 bus.
+	  Use tc25-wifi restart to power-cycle and probe the optional radio.

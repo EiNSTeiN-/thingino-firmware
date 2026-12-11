@@ -5,6 +5,12 @@
 # The TC25 stock app selects PA7 as input and asserts PA6 for package 122.
 gpio input 7
 
+# The early stock reader only requests PB26 when PA7 did not report high.
+# Requesting PB26 as an input also clears both internal pulls on T31.
+if [ "$(gpio read 7)" != 1 ]; then
+	gpio input 58
+fi
+
 # Requesting PB25 through sysfs would clear its stock pull-up.
 vbus=/sys/class/gpio/gpio57/value
 if [ -r "$vbus" ]; then

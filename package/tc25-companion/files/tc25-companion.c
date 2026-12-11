@@ -1,5 +1,6 @@
 #define _DEFAULT_SOURCE
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -7,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/socket.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -18,6 +20,8 @@
 #define PIR_STARTUP_WAIT_MS 675 /* Stock sent its first PIR request about 0.67 s after READY. */
 #define STOCK_PIR_MODE 3U
 #define WIFI_POWER_OFF_SECONDS 2
+#define MODEM_STATUS_TIMEOUT_MS 2000
+#define MODEM_STATUS_REPLY_SIZE 0x4a
 
 struct uart_reply {
 	uint8_t bytes[UINT8_MAX];
@@ -201,13 +205,81 @@ static int wifi_cycle(int fd, int64_t deadline)
 	return tcdrain(fd);
 }
 
+static int signed_be16(const uint8_t *data)
+{
+	int value = (data[0] << 8) | data[1];
+	return (value ^ 0x8000) - 0x8000;
+}
+
+static int query_modem_status(int fd)
+{
+	static const char interface[] = "usb0";
+	// Stock package 122 sends this type-3 request at the start of awake polling.
+	static const uint8_t request[20] = {
+		0x00, 0x03, 0x00, 0x10, 0x01, 0x00, 0x01, 0x00, 0x3c, 0x03, 0x00, 0x00, 0x01,
+	};
+	const struct sockaddr_in camera = {
+		.sin_family = AF_INET,
+		.sin_port = htons(8802),
+		.sin_addr.s_addr = inet_addr("192.168.225.100"),
+	};
+	const struct sockaddr_in modem = {
+		.sin_family = AF_INET,
+		.sin_port = htons(8801),
+		.sin_addr.s_addr = inet_addr("192.168.225.1"),
+	};
+
+	if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, interface, sizeof(interface)) < 0 ||
+	    bind(fd, (const struct sockaddr *)&camera, sizeof(camera)) < 0 ||
+	    connect(fd, (const struct sockaddr *)&modem, sizeof(modem)) < 0)
+		return -1;
+
+	int64_t start = monotonic_ms();
+	if (start < 0 || send(fd, request, sizeof(request), 0) < 0)
+		return -1;
+
+	while (wait_for_port(fd, POLLIN, start + MODEM_STATUS_TIMEOUT_MS) == 0) {
+		uint8_t reply[MODEM_STATUS_REPLY_SIZE];
+		ssize_t count = recv(fd, reply, sizeof(reply), MSG_TRUNC);
+		if (count < 0 && (errno == EINTR || errno == EAGAIN))
+			continue;
+		if (count < 0)
+			return -1;
+		if (count < (ssize_t)sizeof(reply) || reply[0] != 0 || reply[1] != 4 ||
+		    ((reply[2] << 8) | reply[3]) != count - 4)
+			continue;
+		printf("modem status=%u reason=%u rssi=%d rsrp=%d level=%u sequence=%u\n",
+		       reply[4], reply[5], signed_be16(reply + 10), signed_be16(reply + 12),
+		       reply[14], reply[0x49]);
+		return 0;
+	}
+	return -1;
+}
+
+static int modem_status(void)
+{
+	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+	if (fd < 0) {
+		perror("modem status socket");
+		return 1;
+	}
+	int status = query_modem_status(fd) < 0;
+	if (status)
+		perror("modem status on usb0");
+	close(fd);
+	return status;
+}
+
 int main(int argc, char **argv)
 {
+	if (argc == 2 && strcmp(argv[1], "modem-status") == 0)
+		return modem_status();
+
 	int cycle = argc == 2 && strcmp(argv[1], "wifi-cycle") == 0;
 	int boot = argc == 2 && strcmp(argv[1], "boot") == 0;
 
 	if (argc != 1 && !boot && !cycle) {
-		fprintf(stderr, "Usage: tc25-companion [boot|wifi-cycle]\n");
+		fprintf(stderr, "Usage: tc25-companion [boot|wifi-cycle|modem-status]\n");
 		return 2;
 	}
 

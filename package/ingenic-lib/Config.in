@@ -20,6 +20,16 @@ config BR2_PACKAGE_INGENIC_LIB_LIBIMP
 	  the T31 and T41 zeratul variants), but none of those are the
 	  pinned version.
 
+config BR2_PACKAGE_INGENIC_LIB_T31_CAPTURE_ORDER
+	bool "Run T31 microphone AGC before noise suppression"
+	depends on BR2_PACKAGE_INGENIC_LIB_LIBIMP
+	depends on BR2_SOC_FAMILY = "t31" && KERNEL_VERSION_3
+	depends on BR2_TOOLCHAIN_USES_UCLIBC
+	help
+	  Restore the capture processing order used by TC25 stock firmware.
+	  This change is applied only to the pinned T31 1.1.6 uClibc SDK
+	  library. It preserves the SDK's effect switches and AEC path.
+
 config BR2_PACKAGE_INGENIC_LIB_LIBALOG
 	bool "libalog.so (proprietary)"
 	depends on !BR2_PACKAGE_INGENIC_SYSTEM_LIBS_NEO_LIBALOG

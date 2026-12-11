@@ -82,9 +82,19 @@ endif
 
 ACCEL_DIR = $(@D)/acceleration-modules
 
+INGENIC_LIB_IMP_FILE = $(SDK_LIB_DIR)/libimp.so
+ifeq ($(BR2_PACKAGE_INGENIC_LIB_T31_CAPTURE_ORDER),y)
+INGENIC_LIB_IMP_FILE = $(@D)/libimp-capture-order.so
+
+define INGENIC_LIB_BUILD_CMDS
+	python3 $(INGENIC_LIB_PKGDIR)/t31-capture-order.py \
+		$(SDK_LIB_DIR)/libimp.so $(INGENIC_LIB_IMP_FILE)
+endef
+endif
+
 # Staging: install core libs for linking (libsysutils only when selected)
 define INGENIC_LIB_INSTALL_STAGING_CMDS
-	$(INSTALL) -D -m 0644 $(SDK_LIB_DIR)/libimp.so \
+	$(INSTALL) -D -m 0644 $(INGENIC_LIB_IMP_FILE) \
 		$(STAGING_DIR)/usr/lib/libimp.so
 	$(INSTALL) -D -m 0644 $(LIBALOG_FILE) \
 		$(STAGING_DIR)/usr/lib/libalog.so
@@ -117,7 +127,7 @@ endef
 # Target: only install what's selected
 define INGENIC_LIB_INSTALL_TARGET_CMDS
 	$(if $(BR2_PACKAGE_INGENIC_LIB_LIBIMP),\
-		$(INSTALL) -D -m 0644 $(SDK_LIB_DIR)/libimp.so \
+		$(INSTALL) -D -m 0644 $(INGENIC_LIB_IMP_FILE) \
 			$(TARGET_DIR)/usr/lib/libimp.so \
 	)
 	$(if $(BR2_PACKAGE_INGENIC_LIB_LIBALOG),\

@@ -90,6 +90,14 @@ define INGENIC_LIB_BUILD_CMDS
 	python3 $(INGENIC_LIB_PKGDIR)/t31-capture-order.py \
 		$(SDK_LIB_DIR)/libimp.so $(INGENIC_LIB_IMP_FILE)
 endef
+
+# The merged target can contain older SDK copies from dependent packages.
+define INGENIC_LIB_FINALIZE_CAPTURE_ORDER
+	$(INSTALL) -D -m 0644 \
+		$(BUILD_DIR)/ingenic-lib-$(INGENIC_LIB_VERSION)/libimp-capture-order.so \
+		$(TARGET_DIR)/usr/lib/libimp.so
+endef
+INGENIC_LIB_TARGET_FINALIZE_HOOKS += INGENIC_LIB_FINALIZE_CAPTURE_ORDER
 endif
 
 # Staging: install core libs for linking (libsysutils only when selected)

@@ -25,6 +25,9 @@
 #define PIR_STATUS_COMMAND 0x95
 #define PIR_POWER_MASK 3
 #define PIR_POWER_ENABLED 1
+#define POWER_REPORT_COMMAND 0x91
+#define STANDBY_NOTICE_COMMAND 0x97
+#define LOW_POWER_OFF_NOTICE_COMMAND 0xde
 /* The stock receiver pauses for 500 ms between dispatches. A full frame
  * occupies less than 300 ms on the 9600-baud 8E1 link. */
 #define UART_FRAME_TIMEOUT_MS 500
@@ -150,6 +153,8 @@ static int read_ready(int fd, struct uart_reply *reply, uint8_t *data, int64_t d
 				if (!ready_response(reply->bytes + start, reply->received - start))
 					continue;
 				memcpy(data, reply->bytes + start + 3, READY_DATA_SIZE);
+				reply->received = (size_t)(count - i - 1);
+				memcpy(reply->bytes, bytes + i + 1, reply->received);
 				return 0;
 			}
 		}
@@ -170,10 +175,9 @@ static int configure_pir(int fd, int64_t deadline)
 	return 0;
 }
 
-static int ready_probe(int fd, int64_t start, int boot)
+static int ready_probe(int fd, struct uart_reply *reply, int64_t start, int boot)
 {
 	static const uint8_t request[] = {0x7b, 0x04, 0xee, 0x6e};
-	struct uart_reply reply = {0};
 	uint8_t data[READY_DATA_SIZE];
 	int64_t deadline = start + READY_TIMEOUT_MS;
 	int64_t ready_deadline = boot ? start + PIR_STARTUP_WAIT_MS : deadline;
@@ -182,13 +186,13 @@ static int ready_probe(int fd, int64_t start, int boot)
 		perror("companion READY");
 		return -1;
 	}
-	int result = read_ready(fd, &reply, data, ready_deadline);
+	int result = read_ready(fd, reply, data, ready_deadline);
 	if (result < 0 && errno == ETIMEDOUT && boot) {
 		// Stock applies its PIR default when the companion has yet to reply.
 		if (configure_pir(fd, deadline) < 0)
 			return -1;
 		boot = 0;
-		result = read_ready(fd, &reply, data, deadline);
+		result = read_ready(fd, reply, data, deadline);
 	}
 	if (result < 0) {
 		perror("companion READY");
@@ -203,7 +207,38 @@ static int ready_probe(int fd, int64_t start, int boot)
 	return 0;
 }
 
-static void handle_pir_status(int fd, struct uart_reply *reply, int partial_expired)
+static void handle_companion_report(int fd, const uint8_t *frame, size_t length)
+{
+	switch (frame[2]) {
+	case PIR_STATUS_COMMAND:
+		if (length >= 5 && (frame[3] & PIR_POWER_MASK) != PIR_POWER_ENABLED) {
+			int64_t now = monotonic_ms();
+			if (now >= 0)
+				configure_pir(fd, now + UART_FRAME_TIMEOUT_MS);
+		}
+		return;
+	case POWER_REPORT_COMMAND:
+		if (length < 6)
+			return;
+		// Keep the wire value until its scale can be checked on the board.
+		printf("Power report raw=0x%02x%02x", frame[3], frame[4]);
+		if (length >= 7)
+			printf(" wake=0x%02x", frame[5]);
+		putchar('\n');
+		break;
+	case STANDBY_NOTICE_COMMAND:
+		puts("Companion requested standby");
+		break;
+	case LOW_POWER_OFF_NOTICE_COMMAND:
+		puts("Companion reported low-power off");
+		break;
+	default:
+		return;
+	}
+	fflush(stdout);
+}
+
+static void handle_companion_frames(int fd, struct uart_reply *reply, int partial_expired)
 {
 	size_t start = 0;
 
@@ -230,25 +265,19 @@ static void handle_pir_status(int fd, struct uart_reply *reply, int partial_expi
 			start++;
 			continue;
 		}
-		if (frame[2] == PIR_STATUS_COMMAND && length >= 5 &&
-		    (frame[3] & PIR_POWER_MASK) != PIR_POWER_ENABLED) {
-			int64_t now = monotonic_ms();
-			if (now >= 0)
-				configure_pir(fd, now + UART_FRAME_TIMEOUT_MS);
-		}
+		handle_companion_report(fd, frame, length);
 		start += length;
 	}
 	reply->received -= start;
 	memmove(reply->bytes, reply->bytes + start, reply->received);
 }
 
-static int monitor_pir(int fd)
+static int monitor_companion(int fd, struct uart_reply *reply)
 {
-	struct uart_reply reply = {0};
 	struct pollfd port = {.fd = fd, .events = POLLIN};
 
 	for (;;) {
-		int ready = poll(&port, 1, reply.received ? UART_FRAME_TIMEOUT_MS : -1);
+		int ready = poll(&port, 1, reply->received ? UART_FRAME_TIMEOUT_MS : -1);
 		if (ready < 0 && errno == EINTR)
 			continue;
 		if (ready < 0)
@@ -261,15 +290,15 @@ static int monitor_pir(int fd)
 			return -1;
 		ssize_t count = -1;
 		if (ready > 0)
-			count = read(fd, reply.bytes + reply.received,
-				     sizeof(reply.bytes) - reply.received);
+			count = read(fd, reply->bytes + reply->received,
+				     sizeof(reply->bytes) - reply->received);
 		int read_error = errno;
 		if (ready == 0) {
-			handle_pir_status(fd, &reply, 1);
-			reply.received = 0;
+			handle_companion_frames(fd, reply, 1);
+			reply->received = 0;
 		} else if (count > 0) {
-			reply.received += (size_t)count;
-			handle_pir_status(fd, &reply, 0);
+			reply->received += (size_t)count;
+			handle_companion_frames(fd, reply, 0);
 		}
 		if (flock(fd, LOCK_UN) < 0)
 			return -1;
@@ -448,12 +477,14 @@ int main(int argc, char **argv)
 			else
 				status = 0;
 		} else {
-			status = ready_probe(fd, start, boot || service) < 0;
+			struct uart_reply reply = {0};
+			status = ready_probe(fd, &reply, start, boot || service) < 0;
 			if (service) {
+				handle_companion_frames(fd, &reply, 0);
 				close(guard);
 				guard = -1;
-				if (flock(fd, LOCK_UN) < 0 || monitor_pir(fd) < 0) {
-					perror("companion PIR monitor");
+				if (flock(fd, LOCK_UN) < 0 || monitor_companion(fd, &reply) < 0) {
+					perror("companion monitor");
 					status = 1;
 				}
 			}

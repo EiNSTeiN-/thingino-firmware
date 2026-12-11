@@ -1,0 +1,22 @@
+Subject: [PATCH] ric: drive white off on automatic mode changes
+
+The TC25 stock firmware leaves GPIO42 unclaimed on automatic cold boot.
+Its first runtime ADC mode change configures the white output and drives
+it inactive. Follow that behavior for a configured coordinated white
+output, while keeping the existing unclaimed startup state.
+
+diff --git a/ric/ric_daynight.c b/ric/ric_daynight.c
+--- a/ric/ric_daynight.c
++++ b/ric/ric_daynight.c
+@@ -713,6 +713,11 @@ void ric_set_mode(ric_state_t *st, ric_mode_t mode)
+ 	if (mode == st->current_mode)
+ 		return;
+ 
++	/* The TC25 leaves white unclaimed until the first automatic change. */
++	if (st->settings.opmode == RIC_AUTO && st->current_mode != RIC_MODE_UNSET &&
++	    ric_white_disable(st, true) < 0)
++		return;
++
+ 	/* Every night starts on the ladder's lowest rung. */
+ 	if (mode == RIC_MODE_NIGHT) {
+ 		st->ir_level_idx = 0;

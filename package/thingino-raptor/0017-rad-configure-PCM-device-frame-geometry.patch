@@ -1,0 +1,373 @@
+Subject: [PATCH] rad: configure PCM device frame geometry
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+--- a/rad/rad_main.c
++++ b/rad/rad_main.c
+@@ -40,6 +40,41 @@
+ /* Synthetic audio clock: sample-count advance slewed toward
+  * CLOCK_MONOTONIC. Control law and its history live in rad_clock.c. */
+ 
++#define RAD_CODEC_FRAME_MS 20
++#define RAD_DEVICE_FRAME_30_MS 30
++#define RAD_DEFAULT_FRAME_DEPTH 20
++
++static int rad_device_samples(int rate, int frame_ms)
++{
++	return (int)((int64_t)rate * frame_ms / 1000);
++}
++
++/* Codecs and their consumers use 20 ms chunks. Keep at most one
++ * incomplete chunk when an audio device supplies a different period. */
++typedef struct {
++	int16_t *samples;
++	int capacity;
++	int used;
++	int64_t timestamp;
++} rad_pcm_t;
++
++static bool rad_pcm_reserve(rad_pcm_t *pcm, int rate, int frame_ms)
++{
++	if (frame_ms == RAD_CODEC_FRAME_MS)
++		return true;
++	int count = rad_device_samples(rate, RAD_CODEC_FRAME_MS);
++	if (count <= 0)
++		return false;
++	if (count <= pcm->capacity)
++		return true;
++	int16_t *samples = realloc(pcm->samples, (size_t)count * sizeof(*samples));
++	if (!samples)
++		return false;
++	pcm->samples = samples;
++	pcm->capacity = count;
++	return true;
++}
++
+ /* ── AO thread context (needed by ctrl handler for ao-enable/ao-disable) ── */
+ 
+ typedef struct {
+@@ -50,6 +85,7 @@
+ 	_Atomic int flush;
+ 	_Atomic int rate_pending;
+ 	_Atomic int sample_rate;
++	int frame_ms;
+ 	bool speaker_on_demand;
+ 	bool speaker_active;
+ 	bool speaker_gate_error;
+@@ -288,6 +324,9 @@
+ 	int volume;
+ 	int gain;
+ 	int sample_rate;
++	int frame_ms;
++	int capture_frame_depth;
++	rad_pcm_t *pcm;
+ 	int codec_id;
+ 	const char *codec_str;
+ 	bool ao_enabled;
+@@ -319,6 +358,49 @@
+ 	rad_extra_t *extra;
+ } rad_ctrl_ctx_t;
+ 
++static void rad_encode_pcm(rad_ctrl_ctx_t *ctx, const int16_t *pcm, int samples, int64_t ts)
++{
++	const rad_codec_ops_t *ops = *ctx->codec_ops;
++	if (ops) {
++		int size = ops->encode(ctx->codec_ctx, pcm, samples, *ctx->encode_buf,
++				       *ctx->encode_buf_size, ts);
++		if (size > 0 && *ctx->ring)
++			rss_ring_publish(*ctx->ring, *ctx->encode_buf, size, ts, ctx->codec_id, 0,
++					 RSS_SRC_SEQ_NONE);
++	}
++	extra_encode(ctx->extra, pcm, samples, ts);
++}
++
++static void rad_feed_pcm(rad_ctrl_ctx_t *ctx, const int16_t *samples, int count, int64_t ts)
++{
++	if (ctx->frame_ms == RAD_CODEC_FRAME_MS) {
++		rad_encode_pcm(ctx, samples, count, ts);
++		return;
++	}
++
++	rad_pcm_t *pending = ctx->pcm;
++	int chunk = rad_device_samples(ctx->sample_rate, RAD_CODEC_FRAME_MS);
++	for (int offset = 0; offset < count;) {
++		int take = chunk - pending->used;
++		if (take > count - offset)
++			take = count - offset;
++		if (!pending->used)
++			pending->timestamp = ts + (int64_t)offset * 1000000 / ctx->sample_rate;
++		if (take == chunk) {
++			rad_encode_pcm(ctx, samples + offset, chunk, pending->timestamp);
++		} else {
++			memcpy(pending->samples + pending->used, samples + offset,
++			       (size_t)take * sizeof(*samples));
++			pending->used += take;
++			if (pending->used == chunk) {
++				rad_encode_pcm(ctx, pending->samples, chunk, pending->timestamp);
++				pending->used = 0;
++			}
++		}
++		offset += take;
++	}
++}
++
+ static int rad_fmt_result(char *buf, int bufsz, int ret)
+ {
+ 	if (ret == 0)
+@@ -515,6 +597,7 @@
+ 		/* Deinit HAL audio input */
+ 		RSS_HAL_CALL(ctx->ops, audio_deinit, ctx->hal_ctx);
+ 
++		ctx->pcm->used = 0;
+ 		ctx->ai_disabled = true;
+ 		RSS_INFO("audio input disabled");
+ 		return rss_ctrl_resp_ok(resp_buf, resp_buf_size);
+@@ -527,9 +610,9 @@
+ 		/* Reinit HAL audio input */
+ 		rss_audio_config_t audio_cfg = {
+ 			.sample_rate = ctx->sample_rate,
+-			.samples_per_frame = ctx->sample_rate / 50,
++			.samples_per_frame = rad_device_samples(ctx->sample_rate, ctx->frame_ms),
+ 			.chn_count = 1,
+-			.frame_depth = 20,
++			.frame_depth = ctx->capture_frame_depth,
+ 			.ai_vol = ctx->volume,
+ 			.ai_gain = ctx->gain,
+ 			.input_type = ctx->input_type,
+@@ -735,9 +818,9 @@
+ 			rss_config_get_int(ctx->cfg, "audio", "ao_sample_rate", ctx->sample_rate);
+ 		rss_audio_config_t ao_cfg = {
+ 			.sample_rate = ao_rate,
+-			.samples_per_frame = ao_rate / 50,
++			.samples_per_frame = rad_device_samples(ao_rate, ctx->ao_ctx->frame_ms),
+ 			.chn_count = 1,
+-			.frame_depth = 20,
++			.frame_depth = RAD_DEFAULT_FRAME_DEPTH,
+ 		};
+ 		int ret = RSS_HAL_CALL(ctx->ops, ao_init, ctx->hal_ctx, &ao_cfg);
+ 		if (ret != RSS_OK)
+@@ -841,6 +924,10 @@
+ 			new_sample_rate =
+ 				rss_config_get_int(ctx->cfg, "audio", "sample_rate", 16000);
+ 
++		if (!rad_pcm_reserve(ctx->pcm, new_sample_rate, ctx->frame_ms))
++			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "PCM buffer allocation failed");
++		ctx->pcm->used = 0;
++
+ 		/* Save old state for rollback */
+ 		const rad_codec_ops_t *old_ops = *ctx->codec_ops;
+ 		const char *old_codec_str = ctx->codec_str;
+@@ -867,9 +954,9 @@
+ 
+ 		rss_audio_config_t audio_cfg = {
+ 			.sample_rate = new_sample_rate,
+-			.samples_per_frame = new_sample_rate / 50,
++			.samples_per_frame = rad_device_samples(new_sample_rate, ctx->frame_ms),
+ 			.chn_count = 1,
+-			.frame_depth = 20,
++			.frame_depth = ctx->capture_frame_depth,
+ 			.ai_vol = ctx->volume,
+ 			.ai_gain = ctx->gain,
+ 			.input_type = ctx->input_type,
+@@ -881,7 +968,7 @@
+ 			RSS_ERROR("audio-restart: audio_init at %dHz failed: %d, restoring %dHz",
+ 				  new_sample_rate, ret, old_sample_rate);
+ 			audio_cfg.sample_rate = old_sample_rate;
+-			audio_cfg.samples_per_frame = old_sample_rate / 50;
++			audio_cfg.samples_per_frame = rad_device_samples(old_sample_rate, ctx->frame_ms);
+ 			ret = RSS_HAL_CALL(ctx->ops, audio_init, ctx->hal_ctx, &audio_cfg);
+ 			if (ret != RSS_OK)
+ 				RSS_FATAL("audio-restart: HAL restore at %dHz also failed: %d",
+@@ -927,15 +1014,10 @@
+ 			/* Restore HAL to old sample rate before restoring codec */
+ 			if (new_sample_rate != old_sample_rate) {
+ 				RSS_HAL_CALL(ctx->ops, audio_deinit, ctx->hal_ctx);
+-				rss_audio_config_t restore_cfg = {
+-					.sample_rate = old_sample_rate,
+-					.samples_per_frame = old_sample_rate / 50,
+-					.chn_count = 1,
+-					.frame_depth = 20,
+-					.ai_vol = ctx->volume,
+-					.ai_gain = ctx->gain,
+-					.input_type = ctx->input_type,
+-				};
++				rss_audio_config_t restore_cfg = audio_cfg;
++				restore_cfg.sample_rate = old_sample_rate;
++				restore_cfg.samples_per_frame =
++					rad_device_samples(old_sample_rate, ctx->frame_ms);
+ 				if (RSS_HAL_CALL(ctx->ops, audio_init, ctx->hal_ctx,
+ 						 &restore_cfg) != RSS_OK) {
+ 					RSS_FATAL("audio-restart: HAL restore to %dHz failed",
+@@ -1118,9 +1200,9 @@
+ 	ctx->speaker_active = false;
+ 	rss_audio_config_t ao_cfg = {
+ 		.sample_rate = pending_rate,
+-		.samples_per_frame = pending_rate / 50,
++		.samples_per_frame = rad_device_samples(pending_rate, ctx->frame_ms),
+ 		.chn_count = 1,
+-		.frame_depth = 20,
++		.frame_depth = RAD_DEFAULT_FRAME_DEPTH,
+ 	};
+ 	int ret = RSS_HAL_CALL(ctx->ops, ao_init, ctx->hal_ctx, &ao_cfg);
+ 	if (ret == RSS_OK) {
+@@ -1131,7 +1213,7 @@
+ 		RSS_ERROR("ao: rate change to %d failed (%d), restoring %d", pending_rate, ret,
+ 			  old_rate);
+ 		ao_cfg.sample_rate = old_rate;
+-		ao_cfg.samples_per_frame = old_rate / 50;
++		ao_cfg.samples_per_frame = rad_device_samples(old_rate, ctx->frame_ms);
+ 		RSS_HAL_CALL(ctx->ops, ao_init, ctx->hal_ctx, &ao_cfg);
+ 	}
+ }
+@@ -1330,6 +1412,7 @@
+ 	rss_ctrl_t *ctrl = NULL;
+ 	rss_ring_t *ring = NULL;
+ 	uint8_t *encode_buf = NULL;
++	rad_pcm_t pending_pcm = {0};
+ 	const rad_codec_ops_t *codec_ops = NULL;
+ 	rad_codec_ctx_t codec_ctx = {0};
+ 	rad_extra_t extra;
+@@ -1358,6 +1441,18 @@
+ 	int sample_rate = rss_config_get_int(dctx.cfg, "audio", "sample_rate", 16000);
+ 	if (sample_rate <= 0)
+ 		sample_rate = 16000;
++	int frame_ms = rss_config_get_int(dctx.cfg, "audio", "pcm_frame_ms", RAD_CODEC_FRAME_MS);
++	if (frame_ms != RAD_CODEC_FRAME_MS && frame_ms != RAD_DEVICE_FRAME_30_MS) {
++		RSS_WARN("pcm_frame_ms=%d must be 20 or 30; using %d", frame_ms, RAD_CODEC_FRAME_MS);
++		frame_ms = RAD_CODEC_FRAME_MS;
++	}
++	int capture_frame_depth = rss_config_get_int(dctx.cfg, "audio", "capture_frame_depth",
++						    RAD_DEFAULT_FRAME_DEPTH);
++	if (capture_frame_depth < 2 || capture_frame_depth > 50) {
++		RSS_WARN("capture_frame_depth=%d outside 2..50; using %d", capture_frame_depth,
++			 RAD_DEFAULT_FRAME_DEPTH);
++		capture_frame_depth = RAD_DEFAULT_FRAME_DEPTH;
++	}
+ 	int volume = rss_config_get_int(dctx.cfg, "audio", "volume", 80);
+ 	int gain = rss_config_get_int(dctx.cfg, "audio", "gain", 25);
+ 	int ai_dev = rss_config_get_int(dctx.cfg, "audio", "device", 1);
+@@ -1379,11 +1474,16 @@
+ 	if (codec_id == RAD_CODEC_PCMU || codec_id == RAD_CODEC_PCMA)
+ 		sample_rate = 8000;
+ 
++	if (!rad_pcm_reserve(&pending_pcm, sample_rate, frame_ms)) {
++		RSS_FATAL("PCM buffer allocation failed");
++		goto cleanup;
++	}
++
+ 	rss_audio_config_t audio_cfg = {
+ 		.sample_rate = sample_rate,
+-		.samples_per_frame = sample_rate / 50, /* 20ms frames */
++		.samples_per_frame = rad_device_samples(sample_rate, frame_ms),
+ 		.chn_count = 1,
+-		.frame_depth = 20,
++		.frame_depth = capture_frame_depth,
+ 		.ai_vol = volume,
+ 		.ai_gain = gain,
+ 		.input_type = input_type,
+@@ -1457,6 +1557,7 @@
+ 	ao_ctx.ops = ops;
+ 	ao_ctx.hal_ctx = hal_ctx;
+ 	ao_ctx.running = dctx.running;
++	ao_ctx.frame_ms = frame_ms;
+ 	ao_enabled = rss_config_get_bool(dctx.cfg, "audio", "ao_enabled", false);
+ 
+ 	if (ao_enabled) {
+@@ -1464,9 +1565,9 @@
+ 			rss_config_get_int(dctx.cfg, "audio", "ao_sample_rate", sample_rate);
+ 		rss_audio_config_t ao_cfg = {
+ 			.sample_rate = ao_sample_rate,
+-			.samples_per_frame = ao_sample_rate / 50,
++			.samples_per_frame = rad_device_samples(ao_sample_rate, frame_ms),
+ 			.chn_count = 1,
+-			.frame_depth = 20,
++			.frame_depth = RAD_DEFAULT_FRAME_DEPTH,
+ 		};
+ 		ret = RSS_HAL_CALL(ops, ao_init, hal_ctx, &ao_cfg);
+ 		if (ret != RSS_OK) {
+@@ -1519,8 +1620,8 @@
+ 
+ 	/* Encode buffer — sized by codec plugin */
+ 	int encode_buf_size = codec_ctx.encode_buf_size;
+-	if (encode_buf_size < (int)audio_cfg.samples_per_frame * 2)
+-		encode_buf_size = audio_cfg.samples_per_frame * 2;
++	if (encode_buf_size < sample_rate / 50 * 2)
++		encode_buf_size = sample_rate / 50 * 2;
+ 	encode_buf = malloc(encode_buf_size);
+ 	if (!encode_buf) {
+ 		RSS_FATAL("failed to allocate encode buffer");
+@@ -1539,8 +1640,8 @@
+ 	if (!ctrl)
+ 		RSS_WARN("control socket failed (non-fatal)");
+ 
+-	RSS_DEBUG("audio loop: %d samples/frame (%dms), %s", audio_cfg.samples_per_frame, 1000 / 50,
+-		  codec_str);
++	RSS_DEBUG("audio loop: %d device samples/frame (%dms), %s", audio_cfg.samples_per_frame,
++		  frame_ms, codec_str);
+ 
+ 	rad_clock_t synth_clock;
+ 	rad_clock_init(&synth_clock, rss_timestamp_us());
+@@ -1556,6 +1657,9 @@
+ 		.volume = volume,
+ 		.gain = gain,
+ 		.sample_rate = sample_rate,
++		.frame_ms = frame_ms,
++		.capture_frame_depth = capture_frame_depth,
++		.pcm = &pending_pcm,
+ 		.codec_id = codec_id,
+ 		.codec_str = codec_str,
+ 		.ao_enabled = ao_enabled,
+@@ -1618,7 +1722,7 @@
+ 		}
+ 
+ 		int samples = frame.length / 2;
+-		int max_samples = ctrl_ctx.sample_rate / 50; /* 20ms */
++		int max_samples = rad_device_samples(ctrl_ctx.sample_rate, ctrl_ctx.frame_ms);
+ 		if (samples > max_samples)
+ 			samples = max_samples;
+ 
+@@ -1631,21 +1735,12 @@
+ 		int64_t now_us = rss_timestamp_us();
+ 		int64_t ts = rad_clock_stamp(&synth_clock, samples, ctrl_ctx.sample_rate, now_us);
+ 		rad_resync_tick(&resync_log, now_us);
+-		if (synth_clock.resync_us)
++		if (synth_clock.resync_us) {
+ 			rad_resync_note(&resync_log, now_us, synth_clock.resync_us);
++			pending_pcm.used = 0;
++		}
+ 
+-		const int16_t *pcm = frame.data;
+-		int out_len = 0;
+-
+-		if (codec_ops)
+-			out_len = codec_ops->encode(&codec_ctx, pcm, samples, encode_buf,
+-						    encode_buf_size, ts);
+-
+-		if (out_len > 0 && ring)
+-			rss_ring_publish(ring, encode_buf, out_len, ts, ctrl_ctx.codec_id, 0,
+-					 RSS_SRC_SEQ_NONE);
+-
+-		extra_encode(&extra, pcm, samples, ts);
++		rad_feed_pcm(&ctrl_ctx, frame.data, samples, ts);
+ 
+ 		RSS_HAL_CALL(ops, audio_release_frame, hal_ctx, ai_dev, 0, &frame);
+ 
+@@ -1669,6 +1764,7 @@
+ 		rss_ctrl_destroy(ctrl);
+ 	pthread_mutex_destroy(&ao_ctx.drain_mtx);
+ 	pthread_cond_destroy(&ao_ctx.drain_cv);
++	free(pending_pcm.samples);
+ 	free(encode_buf);
+ 	if (codec_ops && codec_ops->deinit)
+ 		codec_ops->deinit(&codec_ctx);
+--- a/config/raptor.conf
++++ b/config/raptor.conf
+@@ -209,6 +209,8 @@
+ # enabled = true
+ # input = amic                # amic (analog mic) or dmic (digital mic array)
+ # sample_rate = 16000
++# pcm_frame_ms = 20          # device frame duration for capture and playback (20 or 30 ms)
++# capture_frame_depth = 20   # PCM capture queue in device frames (2..50)
+ # codec = l16                 # pcmu, pcma, l16, aac, opus
+ # opus_complexity = 0         # 0-10 (lower = less CPU, default 5)
+ # bitrate = 128000            # for aac/opus (bits per second)

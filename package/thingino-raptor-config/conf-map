@@ -150,6 +150,8 @@ str ring sub_slots RAPTOR_RING_SUB_SLOTS
 str ring sub_data_mb RAPTOR_RING_SUB_DATA_MB
 bool audio enabled RAPTOR_AUDIO_ENABLED
 str audio sample_rate RAPTOR_AUDIO_SAMPLE_RATE
+str audio pcm_frame_ms RAPTOR_AUDIO_PCM_FRAME_MS
+str audio capture_frame_depth RAPTOR_AUDIO_CAPTURE_FRAME_DEPTH
 str audio codec RAPTOR_AUDIO_CODEC
 str audio opus_complexity RAPTOR_AUDIO_OPUS_COMPLEXITY
 str audio bitrate RAPTOR_AUDIO_BITRATE

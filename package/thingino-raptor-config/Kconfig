@@ -932,6 +932,14 @@ config RAPTOR_AUDIO_SAMPLE_RATE
 	string "sample_rate (default 16000)"
 	default ""
 
+config RAPTOR_AUDIO_PCM_FRAME_MS
+	string "PCM device frame duration in ms (20 or 30, default 20)"
+	default ""
+
+config RAPTOR_AUDIO_CAPTURE_FRAME_DEPTH
+	string "PCM capture queue depth (2..50, default 20)"
+	default ""
+
 config RAPTOR_AUDIO_CODEC
 	string "codec (pcmu/pcma/l16/aac/opus, default aac)"
 	default "l16" if (RAPTOR_ENV_DEV_WEBCAM = "y")

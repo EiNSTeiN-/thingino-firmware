@@ -94,6 +94,12 @@ Examples:
 }
 ```
 
+The `gpio.usb_en` setting also accepts an object such as
+`{"pin": 57, "drive_on_boot": false}`. With `drive_on_boot` false, the USB
+init script leaves the pin's direction, level and bias as configured by
+the bootloader or kernel. The default is to drive the pin using
+`active_low` and `active_on_boot`.
+
 Processing rules:
 
 - Arrays are executed strictly in order; nothing is reordered.

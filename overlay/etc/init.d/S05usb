@@ -4,6 +4,7 @@
 USB_EN_PIN=""
 USB_EN_ACTIVE_LOW=0
 USB_EN_ACTIVE_ON_BOOT=1
+USB_EN_DRIVE_ON_BOOT=1
 PARSED_PIN=""
 
 CONFIG_JSON="/etc/thingino.json"
@@ -60,16 +61,17 @@ parse_scalar_pin() {
 }
 
 load_usb_gpio_from_json() {
-	local base="gpio.usb_en" raw pin="" active_low=0 active_boot=1 nested_active
+	local base="gpio.usb_en" raw pin="" active_low=0 active_boot=1 drive_boot=1
 	[ -n "$JCT_BIN" ] || return 1
 	[ -r "$CONFIG_JSON" ] || return 1
 	active_low=$(get_bool_or_default "$base.active_low" 0)
 	active_boot=$(get_bool_or_default "$base.active_on_boot" 1)
+	drive_boot=$(get_bool_or_default "$base.drive_on_boot" 1)
 	if jct_has "$base.pin.pin"; then
 		pin=$(jct_get "$base.pin.pin")
-		nested_active=$(get_bool_or_default "$base.pin.active_low" "$active_low")
-		active_low="$nested_active"
+		active_low=$(get_bool_or_default "$base.pin.active_low" "$active_low")
 		active_boot=$(get_bool_or_default "$base.pin.active_on_boot" "$active_boot")
+		drive_boot=$(get_bool_or_default "$base.pin.drive_on_boot" "$drive_boot")
 	elif raw=$(jct_get "$base.pin" 2>/dev/null); then
 		if parse_scalar_pin "$raw"; then
 			pin="$PARSED_PIN"
@@ -83,6 +85,7 @@ load_usb_gpio_from_json() {
 	USB_EN_PIN="$pin"
 	USB_EN_ACTIVE_LOW="$active_low"
 	USB_EN_ACTIVE_ON_BOOT="$active_boot"
+	USB_EN_DRIVE_ON_BOOT="$drive_boot"
 	return 0
 }
 
@@ -91,6 +94,10 @@ load_usb_gpio_from_json
 configure_usb_power() {
 	if [ -n "$USB_EN_PIN" ]; then
 		local pin_on pin_off target state_desc
+		if [ "$USB_EN_DRIVE_ON_BOOT" = "0" ]; then
+			echo -c 240 -e "- Preserve USB power GPIO $USB_EN_PIN boot configuration"
+			return 0
+		fi
 		ensure_command gpio
 		if [ "$USB_EN_ACTIVE_LOW" = "1" ]; then
 			pin_on=0

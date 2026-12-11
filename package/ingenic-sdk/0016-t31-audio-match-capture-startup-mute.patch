@@ -1,0 +1,100 @@
+Subject: [PATCH] t31: audio: support a capture startup mute
+
+The stock TC25 recorder clears complete input blocks for the first 600 ms
+before applying its digital microphone effects. Apply this at the OSS2
+input copy so the SDK processes the same stream, with normal DMA pacing
+and the echo reference intact. Keep it opt-in through a module parameter.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/3.10.14/audio/t31/oss2/interface/xb_snd_dsp.c b/3.10.14/audio/t31/oss2/interface/xb_snd_dsp.c
+--- a/3.10.14/audio/t31/oss2/interface/xb_snd_dsp.c
++++ b/3.10.14/audio/t31/oss2/interface/xb_snd_dsp.c
+@@ -14,6 +14,7 @@
+ #include <linux/vmalloc.h>
+ #include <linux/kthread.h>
+ #include <linux/delay.h>
++#include <linux/math64.h>
+ #include <linux/slab.h>
+ #include <linux/interrupt.h>
+ #include "xb_snd_dsp.h"
+@@ -32,6 +33,11 @@
+ static int dmic_amic_sync = 0;
+ module_param(dmic_amic_sync, int, S_IRUGO);
+ MODULE_PARM_DESC(dmic_amic_sync, "sync flag of amic and dmic");
++
++static unsigned int capture_startup_mute_ms;
++module_param(capture_startup_mute_ms, uint, S_IRUGO);
++MODULE_PARM_DESC(capture_startup_mute_ms,
++		 "Mute initial complete mono S16_LE capture blocks before DSP (ms)");
+ 
+ #ifdef CONFIG_JZ_TS_DMIC
+ extern struct mic_dev *g_mic_dev;
+@@ -1074,8 +1080,15 @@
+ 		dp->pipe_state = SND_DSP_STATE_RUN;
+ 		spin_unlock_irqrestore(&dp->pipe_lock, lock_flags);
+ 	}
+-	if(!ret)
++	if (!ret && object->state != SND_DSP_STATE_RUN) {
++		object->capture_mute_bytes = 0;
++		if (!(file->f_mode & FMODE_WRITE) &&
++		    object->format == AFMT_S16_LE && object->channel == 1)
++			object->capture_mute_bytes =
++				div_u64((u64)object->rate * capture_startup_mute_ms, 1000) *
++				sizeof(s16);
+ 		object->state = SND_DSP_STATE_RUN;
++	}
+ exit:
+ 	mutex_unlock(&dp->mutex);
+ 	return ret;
+@@ -1304,6 +1317,7 @@
+ 	unsigned int size = 0;
+ 	void __user *buff = 0;
+ 	void __user *aecbuff = 0;
++	bool mute;
+ 	/*unsigned long lock_flags;*/
+ 
+ 	if(stream->size == 0){
+@@ -1326,6 +1340,8 @@
+ 	buff = stream->data;
+ 	aecbuff = stream->aec;
+ 	totalsize = stream->size;
++	/* Match the stock SDK's whole-block startup mute. */
++	mute = totalsize <= object->capture_mute_bytes;
+ 	maxsize = SND_TASK_NODE_SIZE / dp->fragment_size * dp->fragment_size;
+ 	while(totalsize){
+ 		size = totalsize > maxsize ? maxsize : totalsize;
+@@ -1350,7 +1366,10 @@
+ 			ret = -EIO;
+ 			break;
+ 		}
+-		ret = copy_to_user(buff, object->buffer, size);
++		if (mute)
++			ret = clear_user(buff, size);
++		else
++			ret = copy_to_user(buff, object->buffer, size);
+ 		if(ret){
+ 			snd_error_print("failed to copy_to_user\n");
+ 			ret = -EIO;
+@@ -1371,6 +1390,10 @@
+ 	}
+ 
+ 	stream->size -= totalsize;
++	if (mute)
++		object->capture_mute_bytes -= stream->size;
++	else if (stream->size)
++		object->capture_mute_bytes = 0;
+ 	object->ioctrl_counter++;
+ 	object->iodata_counter += stream->size;
+ 	return ret;
+diff --git a/3.10.14/audio/t31/oss2/interface/xb_snd_dsp.h b/3.10.14/audio/t31/oss2/interface/xb_snd_dsp.h
+--- a/3.10.14/audio/t31/oss2/interface/xb_snd_dsp.h
++++ b/3.10.14/audio/t31/oss2/interface/xb_snd_dsp.h
+@@ -291,6 +291,7 @@
+ 	unsigned long long iodata_counter;
+ 	/* The member only is valid when the pipe record audio. */
+ 	volatile unsigned char aec_enable;
++	u64 capture_mute_bytes;
+ 	unsigned int rate;
+ 	unsigned int channel;
+ 	unsigned int format;

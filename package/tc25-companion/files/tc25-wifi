@@ -56,4 +56,4 @@ if [ "$(cat "$present")" != N ] || has_card; then
 fi
 
 /usr/sbin/tc25-companion wifi-cycle || fail "companion Wi-Fi power request failed"
-insmod "$module" irq_gpio=9 || fail "could not load HiChannel after the power cycle"
+/usr/sbin/tc25-companion wifi-load "$module" || fail "could not load HiChannel after the power cycle"

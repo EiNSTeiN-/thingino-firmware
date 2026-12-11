@@ -1,6 +1,7 @@
 #define _DEFAULT_SOURCE
 
 #include <arpa/inet.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -9,6 +10,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -205,6 +207,38 @@ static int wifi_cycle(int fd, int64_t deadline)
 	return tcdrain(fd);
 }
 
+static int wifi_load(const char *path)
+{
+	static const char options[] = "irq_gpio=9";
+	char magic[SELFMAG];
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		perror(path);
+		return 1;
+	}
+
+	ssize_t size = pread(fd, magic, sizeof(magic), 0);
+	if (size < 0) {
+		perror(path);
+		close(fd);
+		return 1;
+	}
+	if (size != sizeof(magic) || memcmp(magic, ELFMAG, sizeof(magic)) != 0) {
+		/* Leave non-ELF module formats to the existing loader. */
+		close(fd);
+		execl("/sbin/insmod", "insmod", "--", path, options, (char *)NULL);
+		perror("insmod");
+		return 1;
+	}
+
+	/* A failed probe is terminal for this load on the TC25 kernel. */
+	int status = syscall(SYS_finit_module, fd, options, 0) < 0;
+	if (status)
+		perror("HiChannel module");
+	close(fd);
+	return status;
+}
+
 static int signed_be16(const uint8_t *data)
 {
 	int value = (data[0] << 8) | data[1];
@@ -272,6 +306,8 @@ static int modem_status(void)
 
 int main(int argc, char **argv)
 {
+	if (argc == 3 && strcmp(argv[1], "wifi-load") == 0)
+		return wifi_load(argv[2]);
 	if (argc == 2 && strcmp(argv[1], "modem-status") == 0)
 		return modem_status();
 
@@ -279,7 +315,7 @@ int main(int argc, char **argv)
 	int boot = argc == 2 && strcmp(argv[1], "boot") == 0;
 
 	if (argc != 1 && !boot && !cycle) {
-		fprintf(stderr, "Usage: tc25-companion [boot|wifi-cycle|modem-status]\n");
+		fprintf(stderr, "Usage: tc25-companion [boot|wifi-cycle|wifi-load MODULE|modem-status]\n");
 		return 2;
 	}
 

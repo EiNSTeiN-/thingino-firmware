@@ -108,6 +108,12 @@ ifneq ($(strip $(TC25_FASTSTART_DUMP)),)
 ifneq ($(CAMERA),ubia_tc25_t31zx_gc4653)
 $(error TC25_FASTSTART_DUMP is supported only for ubia_tc25_t31zx_gc4653)
 endif
+ifneq ($(strip $(TC25_STOCK_DUMP)),)
+ifneq ($(TC25_STOCK_DUMP),$(TC25_FASTSTART_DUMP))
+$(error Use TC25_FASTSTART_DUMP alone or set both TC25 dump options to the same path)
+endif
+endif
+override TC25_STOCK_DUMP := $(TC25_FASTSTART_DUMP)
 TC25_FASTSTART_KB := 512
 TC25_FASTSTART_CONFIG_DIR := $(dir $(CAMERA_CONFIG_REAL))
 TC25_FASTSTART_KERNEL_CONFIG := $(abspath $(TC25_FASTSTART_CONFIG_DIR)faststart-kernel.config)
@@ -266,6 +272,15 @@ else
 OUTPUT_DIR ?= $(OUTPUT_ROOT_DIR)/$(GIT_BRANCH)
 endif
 export OUTPUT_DIR
+
+ifeq ($(CAMERA),ubia_tc25_t31zx_gc4653)
+# Read-only stock input, staged as the final overlay in this output directory.
+export TC25_STOCK_DUMP
+TC25_SENSOR_INPUTS := $(OUTPUT_DIR)/tc25-sensors/inputs.sha256
+TC25_SENSOR_OVERLAY := $(abspath $(OUTPUT_DIR)/tc25-sensors/overlay)
+TC25_LEGACY_OVERLAYS := $(THINGINO_USER_OVERLAY_DIRS)
+THINGINO_USER_OVERLAY_DIRS += $(TC25_SENSOR_OVERLAY)
+endif
 
 ifneq ($(filter $(THINGINO_LOG_TARGETS),$(CURRENT_TARGETS)),)
 THINGINO_LOG_BASENAME := $(shell printf '%s' "$(CURRENT_TARGETS)" | tr ' /' '__' | tr -cd 'A-Za-z0-9._-')

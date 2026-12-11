@@ -8,45 +8,28 @@ from pathlib import Path
 from struct import unpack_from
 from tempfile import NamedTemporaryFile
 
+from prepare_tc25_sensors import JOURNAL_OFFSET, SLOT_COUNT, SLOT_SIZE, extract_dump, input_manifest
 
-FLASH_SIZE = 0x1000000
 TAG_OFFSET = 0x40000
 TAG_END = 0x98000
 # Validated TC25 T31ZX/GC4653 tag, RV32 firmware and sensor settings.
 TAG_SHA256 = "be0f90bb2675c8a9191796be580c1e10379bd6cf34c2aa13abf9e8c338e3d845"
-STOCK_JOURNAL = 0x8A0000
 FASTSTART_OFFSET = 0xF80000
 FASTSTART_JOURNAL = 0xFF0000
-JOURNAL_SIZE = 0x10000
-RECORD_SIZE = 0x800
 UBOOT_OFFSET = 0x18000
 UIMAGE_HEADER = 64
 
 
-def build_partition(source):
-    if source.stat().st_size != FLASH_SIZE:
-        raise ValueError("expected the full 16 MiB TC25 SPI NOR dump")
-    with source.open("rb") as flash:
-        flash.seek(TAG_OFFSET)
-        tag = flash.read(TAG_END - TAG_OFFSET)
-        flash.seek(STOCK_JOURNAL)
-        journal = flash.read(JOURNAL_SIZE)
+def build_partition(source, sensor_inputs=None):
+    flash = source.read_bytes()
+    files = extract_dump(flash)
+    if sensor_inputs is not None and input_manifest(files) != sensor_inputs.read_bytes():
+        raise ValueError("the fast-start dump differs from the staged Linux sensor inputs")
+    tag = flash[TAG_OFFSET:TAG_END]
     if sha256(tag).hexdigest() != TAG_SHA256:
         raise ValueError("the imaging tag and firmware differ from the tested TC25 image")
-    if len(journal) != JOURNAL_SIZE:
-        raise ValueError("the stock exposure journal is truncated")
-
-    for index, offset in enumerate(range(0, JOURNAL_SIZE, RECORD_SIZE)):
-        record = journal[offset:offset + RECORD_SIZE]
-        if (
-            record[:4] == b"AUTO"
-            and record[0x68:0x6C] == b"AEND"
-            and unpack_from("<2I", record, 8) == (10, RECORD_SIZE)
-            and unpack_from("<2I", record, 0x1C) == (RECORD_SIZE - 0x6C, index)
-            and unpack_from("<I", record, 0x28)[0] == index + 1
-        ):
-            return tag.ljust(FASTSTART_JOURNAL - FASTSTART_OFFSET, b"\xff") + journal
-    raise ValueError("the stock exposure journal has no complete TC25 records")
+    journal = flash[JOURNAL_OFFSET:JOURNAL_OFFSET + SLOT_COUNT * SLOT_SIZE]
+    return tag.ljust(FASTSTART_JOURNAL - FASTSTART_OFFSET, b"\xff") + journal
 
 
 def check_uboot(bootloader, environment):
@@ -70,10 +53,12 @@ def check_uboot(bootloader, environment):
         raise ValueError("U-Boot is missing the Zeratul prepare command")
 
 
-def write_partition(stock_dump, partition):
+def write_partition(stock_dump, partition, sensor_inputs=None):
     if stock_dump.resolve() == partition.resolve():
         raise ValueError("choose a separate output file for the fast-start partition")
-    payload = build_partition(stock_dump)
+    payload = build_partition(stock_dump, sensor_inputs)
+    if partition.is_file() and not partition.is_symlink() and partition.read_bytes() == payload:
+        return
     with NamedTemporaryFile(dir=partition.parent, delete=False) as output:
         path = Path(output.name)
         try:
@@ -90,6 +75,7 @@ def main():
     pack = modes.add_parser("pack", help="extract the reserve from the stock dump")
     pack.add_argument("stock_dump", type=Path)
     pack.add_argument("partition", type=Path)
+    pack.add_argument("--sensor-inputs", type=Path, help="manifest of the staged Linux sensor files")
     check = modes.add_parser("check-uboot", help="check compiled U-Boot against the build environment")
     check.add_argument("bootloader", type=Path)
     check.add_argument("environment", type=Path)
@@ -97,7 +83,7 @@ def main():
 
     try:
         if args.mode == "pack":
-            write_partition(args.stock_dump, args.partition)
+            write_partition(args.stock_dump, args.partition, args.sensor_inputs)
         else:
             check_uboot(args.bootloader, args.environment)
     except (OSError, ValueError, lzma.LZMAError) as error:

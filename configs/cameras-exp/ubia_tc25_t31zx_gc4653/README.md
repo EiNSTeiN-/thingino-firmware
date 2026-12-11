@@ -1,12 +1,27 @@
-# UbiA TC25 fast-start build
+# UbiA TC25 T31ZX with GC4653
 
-The TC25 profile builds the ordinary UART2 firmware by default. To include the stock RISC-V ISP fast-start data, pass the path to a local 16 MiB stock SPI NOR dump to the usual build command.
+Read the original 16 MiB SPI NOR with an external programmer and keep that dump for rollback. Build with the dump available locally.
 
 ```sh
 make GROUP=exp CAMERA=ubia_tc25_t31zx_gc4653 \
-    TC25_FASTSTART_DUMP=/path/to/tc25.bin fast
+  TC25_STOCK_DUMP=/path/to/tc25-stock.bin fast
 ```
 
-The build validates the imaging tag against the tested TC25 T31ZX and GC4653 payload and requires a complete exposure-journal record. It packs the imaging data and journal into a read-only partition in the last 512 KiB of the 16 MiB flash. The default build directory has a `-faststart` suffix. Use a full-chip SPI programmer when moving between the two layouts.
+The build checks the GC4653 calibration against its stock CRC and selects the latest complete exposure table from the stock journal. It installs both files in SquashFS and in the initial writable overlay. A factory reset can then use the same files from SquashFS. The original dump is used read-only.
 
-The power-on boot uses the ordinary Linux startup path. To select fast-start for one boot, interrupt U-Boot on UART2 at 115200 8N1 and run `run tc25_fastboot`. U-Boot checks the kernel before starting the coprocessor. Linux takes over the ISP before mounting writable data. A failed handoff reboots into the ordinary startup path.
+An existing `THINGINO_USER_DIR` with the previously extracted `gc4653-t31.bin` and `tc25-startup-ae.bin` under `overlay/usr/share/sensor` can still be used. Keep `TC25_STOCK_DUMP` set when repacking an image built from a dump. If it is supplied, its two validated files take precedence over copies in user overlays.
+
+The output is a full 16 MiB SPI NOR image. Program it at offset zero and compare a full readback before powering the board. The console uses UART2 on PA10 and PA11 at 115200 8N1.
+
+## Optional ISP fast-start
+
+Use the fast-start dump option to include the stock RISC-V ISP program and journal. The same dump supplies the Linux calibration and exposure files.
+
+```sh
+make GROUP=exp CAMERA=ubia_tc25_t31zx_gc4653 \
+  TC25_FASTSTART_DUMP=/path/to/tc25-stock.bin fast
+```
+
+The build checks the imaging tag and verifies that the reserve and both Linux sensor files come from the same inputs. The imaging data and complete journal occupy the last 512 KiB of NOR in a read-only partition. The default build directory has a `-faststart` suffix. Use a full-chip SPI programmer when moving between the two layouts.
+
+Power-on still uses ordinary Linux startup. To select fast-start for one boot, interrupt U-Boot on UART2 and run `run tc25_fastboot`. U-Boot checks the kernel before starting the coprocessor. Linux takes over the ISP before mounting writable data. A failed handoff reboots into ordinary startup.

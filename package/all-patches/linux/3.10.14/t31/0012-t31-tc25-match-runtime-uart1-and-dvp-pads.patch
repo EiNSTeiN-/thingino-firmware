@@ -1,0 +1,45 @@
+Subject: [PATCH] MIPS: T31: match the TC25 UART1 RX and DVP clock pads
+
+The stock ISP handoff applies a pull-down to PB24 before selecting
+the port B UART1 route. Since Linux selects that route directly on
+the TC25, apply the runtime bias when the kernel initializes the
+board's pad pulls. Retain the early pull-up for configurations where
+PB24 is not used for UART1 RX.
+
+Keep PA14 as a parallel pixel-clock input without internal bias,
+as the stock loader does when it configures the DVP pad group. The
+TC25 sensor still delivers its frames on the dedicated MIPI pads.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c b/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c
+--- a/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c
++++ b/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c
+@@ -21,7 +21,13 @@ static gpio_pull_table_t soc_gpio_pull_table[] = {
+ 	{ GPIO_PA(11), GPIO_PULL_UP },
+ 	{ GPIO_PA(12), GPIO_PULL_HIZ },
+ 	{ GPIO_PA(13), GPIO_PULL_HIZ },
++	{ GPIO_PA(14), GPIO_PULL_HIZ },
+ 	{ GPIO_PA(7), GPIO_PULL_UP },
++#if defined(CONFIG_SERIAL_JZ47XX_UART1) && !defined(CONFIG_T31_UART1_PORTA)
++	/* The stock ISP handoff selects this bias before UART1 traffic. */
++	{ GPIO_PB(24), GPIO_PULL_DOWN },
++#else
+ 	{ GPIO_PB(24), GPIO_PULL_UP },
++#endif
+ 	{ GPIO_PB(19), GPIO_PULL_UP },
+ #endif
+diff --git a/arch/mips/xburst/soc-t31/common/platform.c b/arch/mips/xburst/soc-t31/common/platform.c
+--- a/arch/mips/xburst/soc-t31/common/platform.c
++++ b/arch/mips/xburst/soc-t31/common/platform.c
+@@ -57,6 +57,10 @@ struct jz_gpio_func_def platform_devio_array[] = {
+ #ifdef CONFIG_SOC_MCLK
+ 	MCLK_PORTA,
+ #endif
++#ifdef CONFIG_T31_TC25_PAD_CONFIG
++	{ .name = "dvp-pclk", .port = GPIO_PORT_A, .func = GPIO_FUNC_1,
++	  .pins = BIT(14), },
++#endif
+ #ifdef CONFIG_SERIAL_JZ47XX_UART0
+ #ifdef CONFIG_T31_TC25_PAD_CONFIG
+ 	UART0_PORTB_TX_RX,

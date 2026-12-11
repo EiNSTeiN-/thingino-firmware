@@ -43,4 +43,8 @@ jct "$CONFIG_JSON" set eth.mac "$eth_mac"
 jct "$CONFIG_JSON" set wlan.mac "$wlan_mac"
 
 # Persist eth MAC to U-Boot environment for network operations (tftp, etc.)
+if fw_printenv 2>&1 >/dev/null | grep -q "Bad CRC"; then
+	echo -c 160 "- Skipping U-Boot MAC persistence on an invalid environment"
+	exit 0
+fi
 fw_setenv ethaddr "$eth_mac" 2>/dev/null

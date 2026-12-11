@@ -2,7 +2,7 @@ TC25_COMPANION_SITE = $(BR2_EXTERNAL_THINGINO_PATH)/package/tc25-companion
 TC25_COMPANION_SITE_METHOD = local
 
 define TC25_COMPANION_BUILD_CMDS
-	$(TARGET_CC) $(TARGET_CFLAGS) -Wall -Wextra -o $(@D)/tc25-companion \
+	$(TARGET_CC) $(TARGET_CFLAGS) -Wall -Wextra -pthread -o $(@D)/tc25-companion \
 		$(@D)/files/tc25-companion.c $(TARGET_LDFLAGS)
 endef
 

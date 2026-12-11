@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -19,7 +21,12 @@
 #define COMPANION_LOCK "/run/lock/tc25-companion.lock"
 #define READY_DATA_SIZE 6
 #define READY_REPLY_MIN (READY_DATA_SIZE + 4)
+#define READY_REPLY_COMMAND 0x9d
 #define READY_TIMEOUT_MS (501 * 50)
+#define INDICATOR_READY_THRESHOLD 5
+#define INDICATOR_TICK_NS 100000000L /* The stock indicator worker sleeps for 100 ms. */
+#define INDICATOR_PB7 "/sys/class/gpio/gpio39/value"
+#define INDICATOR_PB30 "/sys/class/gpio/gpio62/value"
 #define PIR_STARTUP_WAIT_MS 675 /* Stock sent its first PIR request about 0.67 s after READY. */
 #define STOCK_PIR_MODE 3U
 #define PIR_STATUS_COMMAND 0x95
@@ -41,6 +48,69 @@ struct uart_reply {
 	uint8_t bytes[UINT8_MAX];
 	size_t received;
 };
+
+struct startup_indicator {
+	pthread_t worker;
+	atomic_int ready_value;
+	int running;
+	int pb7;
+	int pb30;
+};
+
+static void *blink_startup_indicator(void *argument)
+{
+	struct startup_indicator *indicator = argument;
+	char level;
+	if (pread(indicator->pb30, &level, 1, 0) != 1 || (level != '0' && level != '1')) {
+		fputs("Cannot read companion indicator PB30\n", stderr);
+		return NULL;
+	}
+
+	for (;;) {
+		int ready = atomic_load(&indicator->ready_value);
+		if (ready < 0)
+			return NULL;
+		if (ready < INDICATOR_READY_THRESHOLD) {
+			level = level == '1' ? '0' : '1';
+			if (pwrite(indicator->pb30, &level, 1, 0) != 1 ||
+			    pwrite(indicator->pb7, "0", 1, 0) != 1) {
+				perror("companion indicators");
+				return NULL;
+			}
+		}
+		struct timespec delay = {.tv_nsec = INDICATOR_TICK_NS};
+		while (nanosleep(&delay, &delay) < 0 && errno == EINTR)
+			;
+	}
+}
+
+static void update_startup_indicator(struct startup_indicator *indicator, uint8_t ready)
+{
+	atomic_store(&indicator->ready_value, ready);
+	if (ready >= INDICATOR_READY_THRESHOLD || indicator->running)
+		return;
+
+	// S05gpio and S06modem already own the pad setup. Only change the values.
+	indicator->pb7 = open(INDICATOR_PB7, O_WRONLY | O_CLOEXEC);
+	if (indicator->pb7 < 0) {
+		perror(INDICATOR_PB7);
+		return;
+	}
+	indicator->pb30 = open(INDICATOR_PB30, O_RDWR | O_CLOEXEC);
+	if (indicator->pb30 < 0) {
+		perror(INDICATOR_PB30);
+		close(indicator->pb7);
+		return;
+	}
+	int error = pthread_create(&indicator->worker, NULL, blink_startup_indicator, indicator);
+	if (error == 0) {
+		indicator->running = 1;
+		return;
+	}
+	fprintf(stderr, "companion indicator worker: %s\n", strerror(error));
+	close(indicator->pb30);
+	close(indicator->pb7);
+}
 
 static int serial_setup(int fd)
 {
@@ -126,7 +196,7 @@ static uint8_t frame_xor(const uint8_t *frame, size_t length)
 
 static int ready_response(const uint8_t *reply, size_t length)
 {
-	return reply[0] == 0x7b && reply[1] == length && reply[2] == 0x9d &&
+	return reply[0] == 0x7b && reply[1] == length && reply[2] == READY_REPLY_COMMAND &&
 	       frame_xor(reply, length) == 0xff;
 }
 
@@ -175,7 +245,8 @@ static int configure_pir(int fd, int64_t deadline)
 	return 0;
 }
 
-static int ready_probe(int fd, struct uart_reply *reply, int64_t start, int boot)
+static int ready_probe(int fd, struct uart_reply *reply, int64_t start, int boot,
+		       struct startup_indicator *indicator)
 {
 	static const uint8_t request[] = {0x7b, 0x04, 0xee, 0x6e};
 	uint8_t data[READY_DATA_SIZE];
@@ -200,6 +271,9 @@ static int ready_probe(int fd, struct uart_reply *reply, int64_t start, int boot
 	}
 	printf("READY response %02x %02x %02x %02x %02x %02x\n",
 	       data[0], data[1], data[2], data[3], data[4], data[5]);
+	fflush(stdout);
+	if (indicator)
+		update_startup_indicator(indicator, data[4]);
 
 	// Revision 2 requires an exact PIR mode report, absent from its READY reply.
 	if (boot && ((data[0] & PIR_POWER_MASK) != PIR_POWER_ENABLED || data[4] == 2))
@@ -207,7 +281,8 @@ static int ready_probe(int fd, struct uart_reply *reply, int64_t start, int boot
 	return 0;
 }
 
-static void handle_companion_report(int fd, const uint8_t *frame, size_t length)
+static void handle_companion_report(int fd, const uint8_t *frame, size_t length,
+				    struct startup_indicator *indicator)
 {
 	switch (frame[2]) {
 	case PIR_STATUS_COMMAND:
@@ -232,13 +307,18 @@ static void handle_companion_report(int fd, const uint8_t *frame, size_t length)
 	case LOW_POWER_OFF_NOTICE_COMMAND:
 		puts("Companion reported low-power off");
 		break;
+	case READY_REPLY_COMMAND:
+		if (length >= READY_REPLY_MIN)
+			update_startup_indicator(indicator, frame[7]);
+		return;
 	default:
 		return;
 	}
 	fflush(stdout);
 }
 
-static void handle_companion_frames(int fd, struct uart_reply *reply, int partial_expired)
+static void handle_companion_frames(int fd, struct uart_reply *reply, int partial_expired,
+				    struct startup_indicator *indicator)
 {
 	size_t start = 0;
 
@@ -265,14 +345,14 @@ static void handle_companion_frames(int fd, struct uart_reply *reply, int partia
 			start++;
 			continue;
 		}
-		handle_companion_report(fd, frame, length);
+		handle_companion_report(fd, frame, length, indicator);
 		start += length;
 	}
 	reply->received -= start;
 	memmove(reply->bytes, reply->bytes + start, reply->received);
 }
 
-static int monitor_companion(int fd, struct uart_reply *reply)
+static int monitor_companion(int fd, struct uart_reply *reply, struct startup_indicator *indicator)
 {
 	struct pollfd port = {.fd = fd, .events = POLLIN};
 
@@ -294,11 +374,11 @@ static int monitor_companion(int fd, struct uart_reply *reply)
 				     sizeof(reply->bytes) - reply->received);
 		int read_error = errno;
 		if (ready == 0) {
-			handle_companion_frames(fd, reply, 1);
+			handle_companion_frames(fd, reply, 1, indicator);
 			reply->received = 0;
 		} else if (count > 0) {
 			reply->received += (size_t)count;
-			handle_companion_frames(fd, reply, 0);
+			handle_companion_frames(fd, reply, 0, indicator);
 		}
 		if (flock(fd, LOCK_UN) < 0)
 			return -1;
@@ -478,14 +558,21 @@ int main(int argc, char **argv)
 				status = 0;
 		} else {
 			struct uart_reply reply = {0};
-			status = ready_probe(fd, &reply, start, boot || service) < 0;
+			struct startup_indicator indicator = {.ready_value = INDICATOR_READY_THRESHOLD};
+			status = ready_probe(fd, &reply, start, boot || service, service ? &indicator : NULL) < 0;
 			if (service) {
-				handle_companion_frames(fd, &reply, 0);
+				handle_companion_frames(fd, &reply, 0, &indicator);
 				close(guard);
 				guard = -1;
-				if (flock(fd, LOCK_UN) < 0 || monitor_companion(fd, &reply) < 0) {
+				if (flock(fd, LOCK_UN) < 0 || monitor_companion(fd, &reply, &indicator) < 0) {
 					perror("companion monitor");
 					status = 1;
+				}
+				if (indicator.running) {
+					atomic_store(&indicator.ready_value, -1);
+					pthread_join(indicator.worker, NULL);
+					close(indicator.pb30);
+					close(indicator.pb7);
 				}
 			}
 		}

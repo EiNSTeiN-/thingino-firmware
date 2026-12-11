@@ -1,0 +1,144 @@
+Subject: [PATCH] mmc: honor explicit removal on the TC25 SDIO host
+
+Keep the fixed card capability in the TC25 platform data and use
+manual presence to detach and re-enumerate the companion-powered
+SDIO card. Route the sysfs trigger through the same JZMMC path as
+the HiChannel driver.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/include/linux/mmc/host.h b/include/linux/mmc/host.h
+--- a/include/linux/mmc/host.h
++++ b/include/linux/mmc/host.h
+@@ -282,6 +282,7 @@
+ #define MMC_CAP2_PACKED_CMD	(MMC_CAP2_PACKED_RD | \
+ 				 MMC_CAP2_PACKED_WR)
+ #define MMC_CAP2_NO_PRESCAN_POWERUP (1 << 14)	/* Don't power up before scan */
++#define MMC_CAP2_MANUAL_CARD_DETECT (1 << 15)	/* Explicit presence controls the bus */
+ 
+ 	mmc_pm_flag_t		pm_caps;	/* supported pm features */
+ 
+diff --git a/drivers/mmc/core/core.c b/drivers/mmc/core/core.c
+--- a/drivers/mmc/core/core.c
++++ b/drivers/mmc/core/core.c
+@@ -2333,6 +2333,13 @@
+ {
+ 	int ret;
+ 
++	if ((host->caps2 & MMC_CAP2_MANUAL_CARD_DETECT) &&
++	    host->ops->get_cd && host->ops->get_cd(host) == 0) {
++		if (host->card)
++			mmc_card_set_removed(host->card);
++		return 1;
++	}
++
+ 	if ((host->caps & MMC_CAP_NONREMOVABLE) || !host->bus_ops->alive)
+ 		return 0;
+ 
+@@ -2401,28 +2408,23 @@
+ {
+ 	struct mmc_host *host =
+ 		container_of(work, struct mmc_host, detect.work);
+-	int i;
++	bool fixed_detect = (host->caps & MMC_CAP_NONREMOVABLE) &&
++			    !(host->caps2 & MMC_CAP2_MANUAL_CARD_DETECT);
+ 	bool extend_wakelock = false;
++	int i;
+ 
+ 	if (host->rescan_disable)
+ 		return;
+ 
+-	/* If there is a non-removable card registered, only scan once */
+-	if ((host->caps & MMC_CAP_NONREMOVABLE) && host->rescan_entered)
+-	{
++	if (fixed_detect && host->rescan_entered) {
+ 		wake_unlock(&host->detect_wake_lock);
+ 		return;
+ 	}
+-//	host->rescan_entered = 1;
+ 
+ 	mmc_bus_get(host);
+ 
+-	/*
+-	 * if there is a _removable_ card registered, check whether it is
+-	 * still present
+-	 */
+-	if (host->bus_ops && host->bus_ops->detect && !host->bus_dead
+-	    && !(host->caps & MMC_CAP_NONREMOVABLE))
++	if (!fixed_detect && host->bus_ops && host->bus_ops->detect &&
++	    !host->bus_dead)
+ 		host->bus_ops->detect(host);
+ 
+ 	host->detect_change = 0;
+diff --git a/drivers/mmc/host/jzmmc_v12.c b/drivers/mmc/host/jzmmc_v12.c
+--- a/drivers/mmc/host/jzmmc_v12.c
++++ b/drivers/mmc/host/jzmmc_v12.c
+@@ -1208,7 +1208,9 @@
+ 		clear_bit(JZMMC_CARD_PRESENT, &host->flags);
+ 		mmc_detect_change(host->mmc, 0);
+ #ifdef CLK_CTRL
+-		jzmmc_clk_autoctrl(host, 0);
++		/* Manual SDIO teardown gates the clocks after driver removal. */
++		if (!(host->mmc->caps2 & MMC_CAP2_MANUAL_CARD_DETECT))
++			jzmmc_clk_autoctrl(host, 0);
+ #endif
+ 	}
+ 
+@@ -1489,28 +1491,38 @@
+ 				   struct device_attribute *attr,
+ 					const char *buf, size_t count)
+ {
+-	struct jzmmc_platform_data *pdata = dev->platform_data;
+ 	struct jzmmc_host *host = dev_get_drvdata(dev);
++	bool insert;
+ 
+ 	if (buf == NULL) {
+ 		dev_err(host->dev, "can't set present\n");
+ 		return count;
+ 	}
+ 
+-	if (strnicmp(buf, "INSERT", 6) == 0) {
++	if (strnicmp(buf, "INSERT", 6) == 0)
++		insert = true;
++	else if (strnicmp(buf, "REMOVE", 6) == 0)
++		insert = false;
++	else {
++		dev_err(host->dev, "set present error, "
++			"the argument can't be recognised\n");
++		return count;
++	}
++
++	if (host->mmc->caps2 & MMC_CAP2_MANUAL_CARD_DETECT) {
++		int ret = jzmmc_manual_detect(host->index, insert);
++
++		if (ret)
++			return ret;
++	} else if (insert) {
+ 		dev_info(host->dev, "card insert via sysfs\n");
+ 		set_bit(JZMMC_CARD_PRESENT, &host->flags);
+ 		mmc_detect_change(host->mmc, 0);
+-
+-	} else if (strnicmp(buf, "REMOVE", 6) == 0) {
++	} else {
+ 		dev_info(host->dev, "card remove via sysfs\n");
+ 		clear_bit(JZMMC_CARD_PRESENT, &host->flags);
+ 		mmc_detect_change(host->mmc, 0);
+ 		jzmmc_reset(host);
+-
+-	} else {
+-		dev_err(host->dev, "set present error, "
+-			"the argument can't be recognised\n");
+ 	}
+ 
+ 	return count;
+@@ -1545,6 +1557,10 @@
+ 	mmc->ocr_avail = pdata->ocr_avail;
+ 	mmc->caps |= pdata->capacity;
+ 	mmc->caps2 |= MMC_CAP2_NO_PRESCAN_POWERUP;
++	if (IS_ENABLED(CONFIG_T31_TC25_PAD_CONFIG) &&
++	    IS_ENABLED(CONFIG_JZMMC_V12_MMC1_PA_1BIT) &&
++	    host->index == 1 && pdata->removal == MANUAL)
++		mmc->caps2 |= MMC_CAP2_MANUAL_CARD_DETECT;
+ 	mmc->pm_flags |= pdata->pm_flags;
+ #ifdef CONFIG_MMC_BLOCK_BOUNCE
+ 	mmc->max_blk_count = 65535;

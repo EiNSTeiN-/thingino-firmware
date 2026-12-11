@@ -434,5 +434,21 @@ define INGENIC_SDK_INSTALL_TARGET_CMDS
 	[ "$(BR2_THINGINO_AUDIO)" = "y" ] && $(INSTALL_AUDIO_SUPPORT)
 endef
 
+ifeq ($(CAMERA),ubia_tc25_t31zx_gc4653)
+# Keep the stock-derived sensor inputs available after firstboot erases JFFS2.
+# Use the same ordered user layers that populate the writable overlay.
+define INGENIC_SDK_TC25_FACTORY_CALIBRATION
+	for overlay in $(foreach dir,$(THINGINO_USER_OVERLAY_DIRS),"$(dir)"); do \
+		for file in gc4653-t31.bin tc25-startup-ae.bin; do \
+			input="$$overlay/usr/share/sensor/$$file"; \
+			if [ -f "$$input" ]; then \
+				$(INSTALL) -D -m 0644 "$$input" "$(TARGET_DIR)/usr/share/sensor/$$file" || exit 1; \
+			fi; \
+		done; \
+	done
+endef
+INGENIC_SDK_ROOTFS_PRE_CMD_HOOKS += INGENIC_SDK_TC25_FACTORY_CALIBRATION
+endif
+
 $(eval $(kernel-module))
 $(eval $(generic-package))

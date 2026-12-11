@@ -1,0 +1,52 @@
+From: Francois Chagnon <fc@francoischagnon.net>
+Subject: [PATCH] i2c: match the TC25 stock fast-start sensor timing
+
+The stock SPL uses standard mode on the GC4653 bus at a 100 MHz input
+clock. Its SCL high and low counts are 450 and 550. The SDA hold and
+setup values are 150 and 31. Preserve these values during the optional
+TC25 U-Boot sensor startup.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+---
+diff --git a/arch/mips/dts/t31x-isvp-u-boot.dtsi b/arch/mips/dts/t31x-isvp-u-boot.dtsi
+--- a/arch/mips/dts/t31x-isvp-u-boot.dtsi
++++ b/arch/mips/dts/t31x-isvp-u-boot.dtsi
+@@ -19,6 +19,8 @@
+ };
+ 
+ &i2c0 {
++	clock-frequency = <100000>;
++	ingenic,tc25-sensor-timing;
+ 	status = "okay";
+ };
+ 
+diff --git a/drivers/i2c/ingenic_i2c.c b/drivers/i2c/ingenic_i2c.c
+--- a/drivers/i2c/ingenic_i2c.c
++++ b/drivers/i2c/ingenic_i2c.c
+@@ -76,6 +76,18 @@
+ 
+ 	ingenic_i2c_enable(priv, false);
+ 
++	/* The TC25 SPL uses these counts on I2C0 at a 100 MHz input clock. */
++	if (speed == I2C_SPEED_STANDARD_RATE && khz == 100000 &&
++	    dev_read_bool(bus, "ingenic,tc25-sensor-timing")) {
++		writel(I2C_CTRL_SPDS | I2C_CTRL_REST | I2C_CTRL_SLVDIS |
++		       I2C_CTRL_MD, priv->base + I2C_CTRL);
++		writel(450, priv->base + I2C_SHCNT);
++		writel(550, priv->base + I2C_SLCNT);
++		writel(31, priv->base + I2C_SDASU);
++		writel(150, priv->base + I2C_SDAHD);
++		goto enable;
++	}
++
+ 	/*
+ 	 * The shortest low and high times are 4.7 and 4.0 us in standard mode
+ 	 * and 1.3 and 0.6 us in fast mode. The controller adds eight cycles
+@@ -108,6 +120,7 @@
+ 	writel(clamp(setup, 1, 255), priv->base + I2C_SDASU);
+ 	writel(clamp(hold, 0, 255), priv->base + I2C_SDAHD);
+ 
++enable:
+ 	writel(0, priv->base + I2C_INTM);
+ 
+ 	return ingenic_i2c_enable(priv, true);

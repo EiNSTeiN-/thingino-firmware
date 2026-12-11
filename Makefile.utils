@@ -183,9 +183,10 @@ ifneq ($(TC25_FASTSTART_BIN),)
 		|| { echo "TC25 fast-start payloads do not fit the 16 MiB layout" >&2; exit 1; }
 	@grep -Fxq 'mtdparts=$(SFC_MTDPARTS)' "$(U_BOOT_ENV_TXT)" \
 		&& grep -q '^tc25_fastboot=' "$(U_BOOT_ENV_TXT)" \
-		&& grep -Fxq 'CONFIG_CMD_ZRT=y' "$(U_BOOT_BUILD_DIR)/.config" \
+		&& grep -Fxq 'CONFIG_CMD_ZRT=y' "$(OUTPUT_DIR)/build/uboot-$(THINGINO_UBOOT_VERSION_TAG)/.config" \
 		|| { echo "TC25 fast-start requires a U-Boot rebuilt for this layout" >&2; exit 1; }
-	@"$(HOST_DIR)/bin/unsquashfs" -ls "$(ROOTFS_BIN)" lib/modules | grep -q '/tc25_isp_handoff\.ko$$' \
+	@"$(HOST_DIR)/bin/unsquashfs" -ls "$(ROOTFS_BIN)" lib/modules usr/lib/modules \
+		| grep -q '/tc25_isp_handoff\.ko$$' \
 		|| { echo "TC25 fast-start receiver is missing from SquashFS" >&2; exit 1; }
 endif
 	# create a blank slab

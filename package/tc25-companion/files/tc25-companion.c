@@ -480,6 +480,8 @@ int main(int argc, char **argv)
 		} else {
 			struct uart_reply reply = {0};
 			struct tc25_modem modem = {0};
+			if (service)
+				tc25_modem_start(&modem);
 			status = ready_probe(fd, &reply, start, boot || service, service ? &modem : NULL) < 0;
 			if (service) {
 				handle_companion_frames(fd, &reply, 0, &modem);

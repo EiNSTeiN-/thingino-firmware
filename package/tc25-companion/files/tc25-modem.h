@@ -11,6 +11,7 @@ struct tc25_modem {
 	int running;
 };
 
+void tc25_modem_start(struct tc25_modem *modem);
 void tc25_modem_ready(struct tc25_modem *modem, uint8_t ready);
 void tc25_modem_stop(struct tc25_modem *modem);
 int tc25_modem_status(void);

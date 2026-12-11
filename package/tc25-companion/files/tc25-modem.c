@@ -16,6 +16,8 @@
 
 #define TC25_STATUS_FILE "/run/tc25-modem.status"
 #define READY_ORDINARY 5
+#define READY_PENDING (-1)
+#define READY_STOPPED (-2)
 #define TICK_MS 100
 #define MODEM_POLL_MS 1000
 #define MODEM_LOST_MS 4000
@@ -292,7 +294,7 @@ static void *monitor_modem(void *argument)
 	uint8_t sequence = 0, modem_type = 0;
 	unsigned tick = 0;
 	enum modem_state state = MODEM_DISCONNECTED;
-	for (int ready; (ready = atomic_load(&modem->ready)) >= 0; sleep_tick()) {
+	for (int ready; (ready = atomic_load(&modem->ready)) != READY_STOPPED; sleep_tick()) {
 		int64_t now = now_ms();
 		if (now < 0)
 			break;
@@ -309,7 +311,7 @@ static void *monitor_modem(void *argument)
 			last_report = -1;
 			unlink(TC25_STATUS_FILE);
 		}
-		if (now >= next_poll) {
+		if (ready != READY_PENDING && now >= next_poll) {
 			next_poll = now + MODEM_POLL_MS;
 			if (fd < 0)
 				fd = open_status_socket();
@@ -331,9 +333,8 @@ static void *monitor_modem(void *argument)
 	return NULL;
 }
 
-void tc25_modem_ready(struct tc25_modem *modem, uint8_t ready)
+static void start_worker(struct tc25_modem *modem)
 {
-	atomic_store(&modem->ready, ready);
 	if (modem->running)
 		return;
 	int error = pthread_create(&modem->worker, NULL, monitor_modem, modem);
@@ -343,10 +344,23 @@ void tc25_modem_ready(struct tc25_modem *modem, uint8_t ready)
 		fprintf(stderr, "TC25 modem worker: %s\n", strerror(error));
 }
 
+void tc25_modem_start(struct tc25_modem *modem)
+{
+	/* The stock fast indicator runs while UART1 READY is still pending. */
+	atomic_init(&modem->ready, READY_PENDING);
+	start_worker(modem);
+}
+
+void tc25_modem_ready(struct tc25_modem *modem, uint8_t ready)
+{
+	atomic_store(&modem->ready, ready);
+	start_worker(modem);
+}
+
 void tc25_modem_stop(struct tc25_modem *modem)
 {
 	if (modem->running) {
-		atomic_store(&modem->ready, -1);
+		atomic_store(&modem->ready, READY_STOPPED);
 		pthread_join(modem->worker, NULL);
 	}
 }

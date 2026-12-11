@@ -17,3 +17,11 @@ config BR2_PACKAGE_LIBAUDIOPROCESS_NEO_SDK_HPF
 	help
 	  Use the SDK's 16-byte filter context and its selected Q12
 	  coefficients for microphone capture and speaker playback.
+
+config BR2_PACKAGE_LIBAUDIOPROCESS_NEO_SDK_NS_POLICY
+	bool "Use the stock T31 noise suppression policy"
+	depends on BR2_PACKAGE_LIBAUDIOPROCESS_NEO
+	depends on BR2_SOC_FAMILY = "t31"
+	help
+	  Use the stock T31 gain floors and overdrive coefficients for
+	  all four levels of the floating-point noise suppressor.

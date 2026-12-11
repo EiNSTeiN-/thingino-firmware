@@ -1,0 +1,47 @@
+Subject: [PATCH] ns: add the T31 stock suppression policy
+
+Use the T31 policy coefficients for profiles that select stock tuning.
+The gain map and the floating-point processing path remain shared.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/Makefile b/Makefile
+--- a/Makefile
++++ b/Makefile
+@@ -19,5 +19,9 @@
+ SRCDIR  = src
+ 
++ifeq ($(SDK_NS_POLICY),y)
++CFLAGS += -DWEBRTC_NS_T31_POLICY
++endif
++
+ # Select the SDK coefficient and state layout for compatible profiles.
+ HPF_SOURCE = hpf.c
+ ifeq ($(SDK_HPF),y)
+diff --git a/src/webrtc/modules/audio_processing/ns/ns_core.c b/src/webrtc/modules/audio_processing/ns/ns_core.c
+--- a/src/webrtc/modules/audio_processing/ns/ns_core.c
++++ b/src/webrtc/modules/audio_processing/ns/ns_core.c
+@@ -1018,6 +1018,14 @@ int WebRtcNs_set_policy_core(NoiseSuppressionC* self, int mode) {
+   }
+ 
+   self->aggrMode = mode;
++#ifdef WEBRTC_NS_T31_POLICY
++  // T31 SDK suppression levels, recovered from its WebRtcNs_set_policy_core.
++  static const float overdrive[] = {1.f, 1.25f, 1.4f, 1.6f};
++  static const float gain_floor[] = {0.25f, 0.125f, 0.05f, 0.02f};
++  self->overdrive = overdrive[mode];
++  self->denoiseBound = gain_floor[mode];
++  self->gainmap = mode != 0;
++#else
+   if (mode == 0) {
+     self->overdrive = 1.f;
+     self->denoiseBound = 0.5f;
+@@ -1038,7 +1046,8 @@ int WebRtcNs_set_policy_core(NoiseSuppressionC* self, int mode) {
+     self->denoiseBound = 0.09f;
+     self->gainmap = 1;
+   }
++#endif
+   return 0;
+ }
+ 
+ void WebRtcNs_AnalyzeCore(NoiseSuppressionC* self, const float* speechFrame) {

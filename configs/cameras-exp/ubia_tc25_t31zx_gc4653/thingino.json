@@ -9,7 +9,8 @@
     "ir850": 38,
     "white": {
       "pin": 42,
-      "active_low": false
+      "active_low": false,
+      "ric_control": true
     },
     "mmc_cd": 61,
     "speaker": {

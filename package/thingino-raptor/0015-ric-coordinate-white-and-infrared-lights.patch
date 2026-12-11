@@ -1,0 +1,335 @@
+Subject: [PATCH] ric: coordinate white and infrared lighting
+
+Allow boards to route a configured white lamp through ric. Turn off
+both infrared banks and select daytime optics before enabling white.
+Clear white on mode changes and before manual IR activation. Leave an
+unclaimed white GPIO alone during automatic startup.
+
+diff --git a/raptorctl/raptorctl_dispatch.c b/raptorctl/raptorctl_dispatch.c
+--- a/raptorctl/raptorctl_dispatch.c
++++ b/raptorctl/raptorctl_dispatch.c
+@@ -236,6 +236,7 @@
+ 	{"ircut", NULL, 1, args_val_str},
+ 	{"ir850", NULL, 1, args_val_str},
+ 	{"ir940", NULL, 1, args_val_str},
++	{"white", NULL, 1, args_val_str},
+ 	{"set-threshold", NULL, 2, args_key_val},
+ 	{"set-trigger", NULL, 1, args_val_str},
+ 	{"get-thresholds", NULL, 0, args_none},
+diff --git a/raptorctl/raptorctl_help.c b/raptorctl/raptorctl_help.c
+--- a/raptorctl/raptorctl_help.c
++++ b/raptorctl/raptorctl_help.c
+@@ -144,6 +144,7 @@
+ 	{"rod", "set-stroke-color <0xAARRGGBB>       Global stroke color"},
+ 	{"rod", "set-stroke-size <0-5>               Global stroke width"},
+ 	{"ric", "mode <auto|day|night>               Set day/night mode (GPIO + ISP)"},
++	{"ric", "white <on|off|toggle>               Control a coordinated white lamp"},
+ 	{"ric", "isp-mode <day|night>                Set ISP mode only (no GPIO)"},
+ 	{"ric", "ircut <day|night>                   Drive the IR-cut filter alone (until next "
+ 		"auto switch)"},
+diff --git a/ric/ric_daynight.c b/ric/ric_daynight.c
+--- a/ric/ric_daynight.c
++++ b/ric/ric_daynight.c
+@@ -190,10 +190,10 @@
+ 	st->adc_initialized = false;
+ }
+ 
+-static void gpio_export(int pin)
++static int gpio_export(int pin, const char *direction)
+ {
+ 	if (pin < 0)
+-		return;
++		return -1;
+ 
+ 	char path[64];
+ 	snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/direction", pin);
+@@ -211,17 +211,22 @@
+ 	}
+ 
+ 	int fd = open(path, O_WRONLY);
+-	if (fd >= 0) {
+-		if (write(fd, "out", 3) < 0)
+-			RSS_WARN("gpio %d direction: %s", pin, strerror(errno));
+-		close(fd);
+-	}
+-}
+-
+-static void gpio_set(int pin, int value)
++	if (fd < 0) {
++		RSS_WARN("gpio %d direction: %s", pin, strerror(errno));
++		return -1;
++	}
++	size_t len = strlen(direction);
++	ssize_t written = write(fd, direction, len);
++	if (written != (ssize_t)len)
++		RSS_WARN("gpio %d direction write failed", pin);
++	close(fd);
++	return written == (ssize_t)len ? 0 : -1;
++}
++
++static int gpio_set(int pin, int value)
+ {
+ 	if (pin < 0)
+-		return;
++		return -1;
+ 	char path[64];
+ 	snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/value", pin);
+ 	int fd = open(path, O_WRONLY);
+@@ -229,11 +234,26 @@
+ 		/* As loud as a failed write: a pin that cannot open is an
+ 		 * ircut or LED silently not moving. */
+ 		RSS_WARN("gpio %d set: cannot open: %s", pin, strerror(errno));
+-		return;
+-	}
+-	if (write(fd, value ? "1" : "0", 1) < 0)
++		return -1;
++	}
++	ssize_t written = write(fd, value ? "1" : "0", 1);
++	if (written != 1)
+ 		RSS_WARN("gpio %d set: write failed: %s", pin, strerror(errno));
+ 	close(fd);
++	return written == 1 ? 0 : -1;
++}
++
++int ric_white_disable(ric_state_t *st, bool claim)
++{
++	const ric_config_t *c = &st->settings;
++	if (c->gpio_white < 0)
++		return 0;
++	char path[64];
++	snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/direction", c->gpio_white);
++	/* An automatic cold start leaves an unclaimed white pin alone. */
++	if (!claim && access(path, F_OK) < 0 && errno == ENOENT)
++		return 0;
++	return gpio_export(c->gpio_white, c->white_active_low ? "high" : "low");
+ }
+ 
+ /* ── PWM via the kernel's sysfs class ──
+@@ -331,20 +351,22 @@
+ 	pwm_write(ch, "enable", 1);
+ }
+ 
+-void ric_gpio_init(ric_state_t *st)
+-{
+-	gpio_export(st->settings.gpio_ircut);
++int ric_gpio_init(ric_state_t *st)
++{
++	if (ric_white_disable(st, false) < 0)
++		return -1;
++	gpio_export(st->settings.gpio_ircut, "out");
+ 	if (st->settings.gpio_ircut2 >= 0)
+-		gpio_export(st->settings.gpio_ircut2);
++		gpio_export(st->settings.gpio_ircut2, "out");
+ 	/* Park each bank off right at export: direction "out" leaves the
+ 	 * line raw-low, which on an active-low bank is lit until the
+ 	 * first transition gets around to driving it. */
+ 	if (st->settings.gpio_irled >= 0) {
+-		gpio_export(st->settings.gpio_irled);
++		gpio_export(st->settings.gpio_irled, "out");
+ 		gpio_set(st->settings.gpio_irled, st->settings.irled_active_low ? 1 : 0);
+ 	}
+ 	if (st->settings.gpio_irled2 >= 0) {
+-		gpio_export(st->settings.gpio_irled2);
++		gpio_export(st->settings.gpio_irled2, "out");
+ 		gpio_set(st->settings.gpio_irled2, st->settings.irled2_active_low ? 1 : 0);
+ 	}
+ 	/* PWM banks are parked the same way, for the same reason: whatever
+@@ -353,6 +375,7 @@
+ 		pwm_park(st->settings.pwm_irled, st->settings.pwm_period_ns);
+ 	if (st->settings.pwm_irled2 >= 0)
+ 		pwm_park(st->settings.pwm_irled2, st->settings.pwm_period_ns);
++	return 0;
+ }
+ 
+ /*
+@@ -448,7 +471,8 @@
+ 		return -1;
+ 	bool alow = bank940 ? c->irled2_active_low : c->irled_active_low;
+ 	int raw = (on != alow) ? 1 : 0;
+-	gpio_set(pin, raw);
++	if (gpio_set(pin, raw) < 0)
++		return -2;
+ 	RSS_INFO("%s: gpio %d=%d (%s)", bank940 ? "ir940" : "ir850", pin, raw, on ? "on" : "off");
+ 	return 0;
+ }
+@@ -462,7 +486,45 @@
+ /* raptorctl ric ir850|ir940 on|off. */
+ int ric_irled_manual(ric_state_t *st, bool bank940, bool on)
+ {
++	if (on && ric_irled_present(&st->settings, bank940) && ric_white_disable(st, false) < 0)
++		return -2;
+ 	return irled_drive(st, bank940, on, true);
++}
++
++int ric_white_control(ric_state_t *st, const char *value)
++{
++	const ric_config_t *c = &st->settings;
++	if (c->gpio_white < 0)
++		return -1;
++	bool on = strcmp(value, "on") == 0;
++	if (strcmp(value, "toggle") == 0) {
++		char path[64], raw;
++		snprintf(path, sizeof(path), "/sys/class/gpio/gpio%d/value", c->gpio_white);
++		int fd = open(path, O_RDONLY);
++		if (fd < 0) {
++			if (errno != ENOENT)
++				return -2;
++			on = true;
++		} else {
++			ssize_t count = read(fd, &raw, 1);
++			close(fd);
++			if (count != 1 || (raw != '0' && raw != '1'))
++				return -2;
++			on = (raw == '1') == c->white_active_low;
++		}
++	}
++
++	if (on) {
++		if ((ric_irled_present(c, false) && irled_drive(st, false, false, false) < 0) ||
++		    (ric_irled_present(c, true) && irled_drive(st, true, false, false) < 0))
++			return -2;
++		st->settings.opmode = RIC_FORCE_DAY;
++		rss_config_set_str(st->cfg, "ircut", "mode", "day");
++		ric_force_mode(st, RIC_MODE_DAY);
++	}
++	if (gpio_export(c->gpio_white, on != c->white_active_low ? "high" : "low") < 0)
++		return -2;
++	return on;
+ }
+ 
+ void ric_apply_optics(ric_state_t *st, ric_mode_t mode)
+diff --git a/ric/ric_json.c b/ric/ric_json.c
+--- a/ric/ric_json.c
++++ b/ric/ric_json.c
+@@ -424,6 +424,15 @@
+ 				 c->pwm_irled2_level);
+ 	}
+ 
++	cJSON *white = cJSON_GetObjectItemCaseSensitive(gpio, "white");
++	if (cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(white, "ric_control")) &&
++	    gpio_object(white, "white", &c->gpio_white, &c->white_active_low) &&
++	    (c->gpio_white == c->gpio_ircut || c->gpio_white == c->gpio_ircut2 ||
++	     c->gpio_white == c->gpio_irled || c->gpio_white == c->gpio_irled2)) {
++		RSS_WARN("gpio.white shares an optics GPIO -- ignored");
++		c->gpio_white = -1;
++	}
++
+ 	cJSON_Delete(root);
+ 
+ 	if (c->gpio_ircut >= 0 || c->gpio_irled >= 0)
+diff --git a/ric/ric_main.c b/ric/ric_main.c
+--- a/ric/ric_main.c
++++ b/ric/ric_main.c
+@@ -317,8 +317,8 @@
+ 		int rc = ric_irled_manual(st, bank940, strcmp(val, "on") == 0);
+ 		if (rc == -2)
+ 			return rss_ctrl_resp_error(resp_buf, resp_buf_size,
+-						   bank940 ? "ir940 PWM write failed"
+-							   : "ir850 PWM write failed");
++						   bank940 ? "ir940 transition failed"
++							   : "ir850 transition failed");
+ 		if (rc < 0)
+ 			return rss_ctrl_resp_error(
+ 				resp_buf, resp_buf_size,
+@@ -335,21 +335,40 @@
+ 		return rss_ctrl_resp_json(resp_buf, resp_buf_size, r);
+ 	}
+ 
++	if (strcmp(cmd, "white") == 0) {
++		char val[8];
++		if (rss_json_get_str(cmd_json, "value", val, sizeof(val)) != 0 ||
++		    (strcmp(val, "on") != 0 && strcmp(val, "off") != 0 && strcmp(val, "toggle") != 0))
++			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "need value on|off|toggle");
++		int state = ric_white_control(st, val);
++		if (state < 0)
++			return rss_ctrl_resp_error(resp_buf, resp_buf_size,
++				state == -1 ? "no coordinated white light configured" : "white light transition failed");
++		cJSON *r = cJSON_CreateObject();
++		cJSON_AddStringToObject(r, "status", "ok");
++		cJSON_AddStringToObject(r, "white", state ? "on" : "off");
++		return rss_ctrl_resp_json(resp_buf, resp_buf_size, r);
++	}
++
+ 	if (strcmp(cmd, "mode") == 0) {
+ 		char val[16];
+ 		if (rss_json_get_str(cmd_json, "value", val, sizeof(val)) == 0) {
++			ric_opmode_t opmode;
+ 			if (strcmp(val, "day") == 0) {
+-				st->settings.opmode = RIC_FORCE_DAY;
+-				ric_force_mode(st, RIC_MODE_DAY);
++				opmode = RIC_FORCE_DAY;
+ 			} else if (strcmp(val, "night") == 0) {
+-				st->settings.opmode = RIC_FORCE_NIGHT;
+-				ric_force_mode(st, RIC_MODE_NIGHT);
++				opmode = RIC_FORCE_NIGHT;
+ 			} else if (strcmp(val, "auto") == 0) {
+-				st->settings.opmode = RIC_AUTO;
++				opmode = RIC_AUTO;
+ 			} else {
+ 				return rss_ctrl_resp_error(resp_buf, resp_buf_size,
+ 							   "need value auto|day|night");
+ 			}
++			if (ric_white_disable(st, opmode != RIC_AUTO) < 0)
++				return rss_ctrl_resp_error(resp_buf, resp_buf_size, "white light off failed");
++			st->settings.opmode = opmode;
++			if (opmode != RIC_AUTO)
++				ric_force_mode(st, opmode == RIC_FORCE_NIGHT ? RIC_MODE_NIGHT : RIC_MODE_DAY);
+ 			rss_config_set_str(st->cfg, "ircut", "mode", val);
+ 		}
+ 		cJSON *r = cJSON_CreateObject();
+@@ -734,6 +753,7 @@
+ 		return ret < 0 ? 1 : 0;
+ 	ric_state_t st = {0};
+ 	st.adc_fd = -1;
++	st.settings.gpio_white = -1;
+ 	int epoll_fd = -1;
+ 
+ 	if (!rss_config_get_bool(ctx.cfg, "ircut", "enabled", true)) {
+@@ -773,7 +793,8 @@
+ 		goto cleanup;
+ 
+ 	/* Init GPIOs */
+-	ric_gpio_init(&st);
++	if (ric_gpio_init(&st) < 0)
++		goto cleanup;
+ 
+ 	/* Init ADC if trigger=adc; fall back to luma on failure */
+ 	if (st.settings.trigger == RIC_TRIGGER_ADC) {
+@@ -911,6 +932,7 @@
+ 	RSS_INFO("ric shutting down");
+ 
+ cleanup:
++	ric_white_disable(&st, false);
+ 	ric_adc_cleanup(&st);
+ 	if (epoll_fd >= 0)
+ 		close(epoll_fd);
+diff --git a/ric/ric.h b/ric/ric.h
+--- a/ric/ric.h
++++ b/ric/ric.h
+@@ -125,6 +125,7 @@
+ 	int gpio_ircut2; /* second pin for dual GPIO mode, -1 = single */
+ 	int gpio_irled;	 /* IR LED enable pin (ir850) */
+ 	int gpio_irled2; /* second IR LED pin (ir940), -1 = none */
++	int gpio_white; /* white lamp managed together with the IR banks */
+ 	/*
+ 	 * Inverted drive, single-pin forms only: a dual-pin ircut
+ 	 * expresses polarity by pin order (first = day, second = night)
+@@ -134,6 +135,7 @@
+ 	bool ircut_active_low;	/* single-pin ircut driven inverted */
+ 	bool irled_active_low;	/* ir850 bank lights on 0 */
+ 	bool irled2_active_low; /* ir940 bank lights on 0 */
++	bool white_active_low;
+ 
+ 	/*
+ 	 * PWM channels on pwmchip0 (-1 = not used), for a bank wired to a
+@@ -321,7 +323,9 @@
+ } ric_state_t;
+ 
+ /* ric_daynight.c */
+-void ric_gpio_init(ric_state_t *st);
++int ric_gpio_init(ric_state_t *st);
++int ric_white_disable(ric_state_t *st, bool claim);
++int ric_white_control(ric_state_t *st, const char *value);
+ void ric_apply_optics(ric_state_t *st, ric_mode_t mode);
+ void ric_commit_mode(ric_state_t *st, ric_mode_t mode, bool apply_isp);
+ void ric_set_mode(ric_state_t *st, ric_mode_t mode);

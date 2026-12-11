@@ -4,9 +4,9 @@
 # ric owns the IR LED banks on Raptor, so ir850/ir940 switching goes
 # through raptorctl and stays coherent with automatic day/night (a
 # manual switch is transient: the next transition reasserts the
-# mode). White light is not a ric concern, so it keeps the stock
-# gpio path with active_low handling from thingino.json or the
-# device tree. read always reports the real gpio level.
+# mode). A board can give ric exclusive control of its white and
+# IR outputs. Other white lights use the GPIO path and polarity from
+# thingino.json or the device tree. read reports the real GPIO level.
 # Installed by thingino-raptor; called by daynight-era UI paths.
 
 show_help() {
@@ -125,7 +125,7 @@ case "$type" in
 		;;
 esac
 
-if [ "true" = "$(get_config_active_low "$type")" ]; then
+if [ "true" = "$(get_config_active_low "${ric_bank:-$type}")" ]; then
 	pin_on=0
 	pin_off=1
 else
@@ -140,6 +140,42 @@ read_level() {
 		printf '0'
 	fi
 }
+
+ric_light_control() {
+	local response
+	response=$(raptorctl ric "$1" "$2") || return 1
+	case "$response" in
+		*'"status":"ok"'*) return 0 ;;
+	esac
+	printf '%s\n' "$response" >&2
+	return 1
+}
+
+if [ "$(jct /etc/thingino.json get gpio.white.ric_control 2>/dev/null)" = true ]; then
+	want=
+	case "$mode" in
+		0 | off) want=off ;;
+		1 | on) want=on ;;
+		~ | toggle) want=toggle ;;
+	esac
+	if [ -n "$want" ]; then
+		if [ "$type" = white ]; then
+			ric_light_control white "$want"
+			exit $?
+		fi
+		if [ -n "$ric_bank" ]; then
+			if [ "$want" = toggle ]; then
+				if [ "$(read_level)" = 1 ]; then
+					want=off
+				else
+					want=on
+				fi
+			fi
+			ric_light_control "$ric_bank" "$want"
+			exit $?
+		fi
+	fi
+fi
 
 case "$mode" in
 	0 | off)

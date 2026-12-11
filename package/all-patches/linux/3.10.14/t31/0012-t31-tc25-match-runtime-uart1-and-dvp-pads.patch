@@ -15,7 +15,7 @@ Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
 diff --git a/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c b/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c
 --- a/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c
 +++ b/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c
-@@ -21,7 +21,13 @@ static gpio_pull_table_t soc_gpio_pull_table[] = {
+@@ -20,8 +20,14 @@ static gpio_pull_table_t soc_gpio_pull_table[] = {
  	{ GPIO_PA(11), GPIO_PULL_UP },
  	{ GPIO_PA(12), GPIO_PULL_HIZ },
  	{ GPIO_PA(13), GPIO_PULL_HIZ },
@@ -29,10 +29,11 @@ diff --git a/arch/mips/xburst/soc-t31/chip-t31/isvp/Swan/gpio_customized.c b/arc
 +#endif
  	{ GPIO_PB(19), GPIO_PULL_UP },
  #endif
+ };
 diff --git a/arch/mips/xburst/soc-t31/common/platform.c b/arch/mips/xburst/soc-t31/common/platform.c
 --- a/arch/mips/xburst/soc-t31/common/platform.c
 +++ b/arch/mips/xburst/soc-t31/common/platform.c
-@@ -57,6 +57,10 @@ struct jz_gpio_func_def platform_devio_array[] = {
+@@ -60,6 +60,10 @@ struct jz_gpio_func_def platform_devio_array[] = {
  #ifdef CONFIG_SOC_MCLK
  	MCLK_PORTA,
  #endif

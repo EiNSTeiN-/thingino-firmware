@@ -3,7 +3,7 @@ TC25_COMPANION_SITE_METHOD = local
 
 define TC25_COMPANION_BUILD_CMDS
 	$(TARGET_CC) $(TARGET_CFLAGS) -Wall -Wextra -pthread -o $(@D)/tc25-companion \
-		$(@D)/files/tc25-companion.c $(TARGET_LDFLAGS)
+		$(@D)/files/tc25-companion.c $(@D)/files/tc25-modem.c $(TARGET_LDFLAGS)
 endef
 
 define TC25_COMPANION_INSTALL_TARGET_CMDS

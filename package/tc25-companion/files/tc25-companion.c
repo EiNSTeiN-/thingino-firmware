@@ -1,17 +1,15 @@
 #define _DEFAULT_SOURCE
 
-#include <arpa/inet.h>
+#include "tc25-modem.h"
+
 #include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <pthread.h>
-#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/file.h>
-#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <termios.h>
 #include <time.h>
@@ -23,10 +21,6 @@
 #define READY_REPLY_MIN (READY_DATA_SIZE + 4)
 #define READY_REPLY_COMMAND 0x9d
 #define READY_TIMEOUT_MS (501 * 50)
-#define INDICATOR_READY_THRESHOLD 5
-#define INDICATOR_TICK_NS 100000000L /* The stock indicator worker sleeps for 100 ms. */
-#define INDICATOR_PB7 "/sys/class/gpio/gpio39/value"
-#define INDICATOR_PB30 "/sys/class/gpio/gpio62/value"
 #define PIR_STARTUP_WAIT_MS 675 /* Stock sent its first PIR request about 0.67 s after READY. */
 #define STOCK_PIR_MODE 3U
 #define PIR_STATUS_COMMAND 0x95
@@ -41,76 +35,11 @@
 /* Give the monitor's short serial read/write a chance to finish. */
 #define UART_LOCK_RETRY_US 20000
 #define WIFI_POWER_OFF_SECONDS 2
-#define MODEM_STATUS_TIMEOUT_MS 2000
-#define MODEM_STATUS_REPLY_SIZE 0x4a
 
 struct uart_reply {
 	uint8_t bytes[UINT8_MAX];
 	size_t received;
 };
-
-struct startup_indicator {
-	pthread_t worker;
-	atomic_int ready_value;
-	int running;
-	int pb7;
-	int pb30;
-};
-
-static void *blink_startup_indicator(void *argument)
-{
-	struct startup_indicator *indicator = argument;
-	char level;
-	if (pread(indicator->pb30, &level, 1, 0) != 1 || (level != '0' && level != '1')) {
-		fputs("Cannot read companion indicator PB30\n", stderr);
-		return NULL;
-	}
-
-	for (;;) {
-		int ready = atomic_load(&indicator->ready_value);
-		if (ready < 0)
-			return NULL;
-		if (ready < INDICATOR_READY_THRESHOLD) {
-			level = level == '1' ? '0' : '1';
-			if (pwrite(indicator->pb30, &level, 1, 0) != 1 ||
-			    pwrite(indicator->pb7, "0", 1, 0) != 1) {
-				perror("companion indicators");
-				return NULL;
-			}
-		}
-		struct timespec delay = {.tv_nsec = INDICATOR_TICK_NS};
-		while (nanosleep(&delay, &delay) < 0 && errno == EINTR)
-			;
-	}
-}
-
-static void update_startup_indicator(struct startup_indicator *indicator, uint8_t ready)
-{
-	atomic_store(&indicator->ready_value, ready);
-	if (ready >= INDICATOR_READY_THRESHOLD || indicator->running)
-		return;
-
-	// S05gpio and S06modem already own the pad setup. Only change the values.
-	indicator->pb7 = open(INDICATOR_PB7, O_WRONLY | O_CLOEXEC);
-	if (indicator->pb7 < 0) {
-		perror(INDICATOR_PB7);
-		return;
-	}
-	indicator->pb30 = open(INDICATOR_PB30, O_RDWR | O_CLOEXEC);
-	if (indicator->pb30 < 0) {
-		perror(INDICATOR_PB30);
-		close(indicator->pb7);
-		return;
-	}
-	int error = pthread_create(&indicator->worker, NULL, blink_startup_indicator, indicator);
-	if (error == 0) {
-		indicator->running = 1;
-		return;
-	}
-	fprintf(stderr, "companion indicator worker: %s\n", strerror(error));
-	close(indicator->pb30);
-	close(indicator->pb7);
-}
 
 static int serial_setup(int fd)
 {
@@ -246,7 +175,7 @@ static int configure_pir(int fd, int64_t deadline)
 }
 
 static int ready_probe(int fd, struct uart_reply *reply, int64_t start, int boot,
-		       struct startup_indicator *indicator)
+		       struct tc25_modem *modem)
 {
 	static const uint8_t request[] = {0x7b, 0x04, 0xee, 0x6e};
 	uint8_t data[READY_DATA_SIZE];
@@ -272,8 +201,8 @@ static int ready_probe(int fd, struct uart_reply *reply, int64_t start, int boot
 	printf("READY response %02x %02x %02x %02x %02x %02x\n",
 	       data[0], data[1], data[2], data[3], data[4], data[5]);
 	fflush(stdout);
-	if (indicator)
-		update_startup_indicator(indicator, data[4]);
+	if (modem)
+		tc25_modem_ready(modem, data[4]);
 
 	// Revision 2 requires an exact PIR mode report, absent from its READY reply.
 	if (boot && ((data[0] & PIR_POWER_MASK) != PIR_POWER_ENABLED || data[4] == 2))
@@ -282,7 +211,7 @@ static int ready_probe(int fd, struct uart_reply *reply, int64_t start, int boot
 }
 
 static void handle_companion_report(int fd, const uint8_t *frame, size_t length,
-				    struct startup_indicator *indicator)
+				    struct tc25_modem *modem)
 {
 	switch (frame[2]) {
 	case PIR_STATUS_COMMAND:
@@ -309,7 +238,7 @@ static void handle_companion_report(int fd, const uint8_t *frame, size_t length,
 		break;
 	case READY_REPLY_COMMAND:
 		if (length >= READY_REPLY_MIN)
-			update_startup_indicator(indicator, frame[7]);
+			tc25_modem_ready(modem, frame[7]);
 		return;
 	default:
 		return;
@@ -318,7 +247,7 @@ static void handle_companion_report(int fd, const uint8_t *frame, size_t length,
 }
 
 static void handle_companion_frames(int fd, struct uart_reply *reply, int partial_expired,
-				    struct startup_indicator *indicator)
+				    struct tc25_modem *modem)
 {
 	size_t start = 0;
 
@@ -345,14 +274,14 @@ static void handle_companion_frames(int fd, struct uart_reply *reply, int partia
 			start++;
 			continue;
 		}
-		handle_companion_report(fd, frame, length, indicator);
+		handle_companion_report(fd, frame, length, modem);
 		start += length;
 	}
 	reply->received -= start;
 	memmove(reply->bytes, reply->bytes + start, reply->received);
 }
 
-static int monitor_companion(int fd, struct uart_reply *reply, struct startup_indicator *indicator)
+static int monitor_companion(int fd, struct uart_reply *reply, struct tc25_modem *modem)
 {
 	struct pollfd port = {.fd = fd, .events = POLLIN};
 
@@ -374,11 +303,11 @@ static int monitor_companion(int fd, struct uart_reply *reply, struct startup_in
 				     sizeof(reply->bytes) - reply->received);
 		int read_error = errno;
 		if (ready == 0) {
-			handle_companion_frames(fd, reply, 1, indicator);
+			handle_companion_frames(fd, reply, 1, modem);
 			reply->received = 0;
 		} else if (count > 0) {
 			reply->received += (size_t)count;
-			handle_companion_frames(fd, reply, 0, indicator);
+			handle_companion_frames(fd, reply, 0, modem);
 		}
 		if (flock(fd, LOCK_UN) < 0)
 			return -1;
@@ -449,77 +378,12 @@ static int wifi_load(const char *path)
 	return status;
 }
 
-static int signed_be16(const uint8_t *data)
-{
-	int value = (data[0] << 8) | data[1];
-	return (value ^ 0x8000) - 0x8000;
-}
-
-static int query_modem_status(int fd)
-{
-	static const char interface[] = "usb0";
-	// Stock package 122 sends this type-3 request at the start of awake polling.
-	static const uint8_t request[20] = {
-		0x00, 0x03, 0x00, 0x10, 0x01, 0x00, 0x01, 0x00, 0x3c, 0x03, 0x00, 0x00, 0x01,
-	};
-	const struct sockaddr_in camera = {
-		.sin_family = AF_INET,
-		.sin_port = htons(8802),
-		.sin_addr.s_addr = inet_addr("192.168.225.100"),
-	};
-	const struct sockaddr_in modem = {
-		.sin_family = AF_INET,
-		.sin_port = htons(8801),
-		.sin_addr.s_addr = inet_addr("192.168.225.1"),
-	};
-
-	if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, interface, sizeof(interface)) < 0 ||
-	    bind(fd, (const struct sockaddr *)&camera, sizeof(camera)) < 0 ||
-	    connect(fd, (const struct sockaddr *)&modem, sizeof(modem)) < 0)
-		return -1;
-
-	int64_t start = monotonic_ms();
-	if (start < 0 || send(fd, request, sizeof(request), 0) < 0)
-		return -1;
-
-	while (wait_for_port(fd, POLLIN, start + MODEM_STATUS_TIMEOUT_MS) == 0) {
-		uint8_t reply[MODEM_STATUS_REPLY_SIZE];
-		ssize_t count = recv(fd, reply, sizeof(reply), MSG_TRUNC);
-		if (count < 0 && (errno == EINTR || errno == EAGAIN))
-			continue;
-		if (count < 0)
-			return -1;
-		if (count < (ssize_t)sizeof(reply) || reply[0] != 0 || reply[1] != 4 ||
-		    ((reply[2] << 8) | reply[3]) != count - 4)
-			continue;
-		printf("modem status=%u reason=%u rssi=%d rsrp=%d level=%u sequence=%u\n",
-		       reply[4], reply[5], signed_be16(reply + 10), signed_be16(reply + 12),
-		       reply[14], reply[0x49]);
-		return 0;
-	}
-	return -1;
-}
-
-static int modem_status(void)
-{
-	int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-	if (fd < 0) {
-		perror("modem status socket");
-		return 1;
-	}
-	int status = query_modem_status(fd) < 0;
-	if (status)
-		perror("modem status on usb0");
-	close(fd);
-	return status;
-}
-
 int main(int argc, char **argv)
 {
 	if (argc == 3 && strcmp(argv[1], "wifi-load") == 0)
 		return wifi_load(argv[2]);
 	if (argc == 2 && strcmp(argv[1], "modem-status") == 0)
-		return modem_status();
+		return tc25_modem_status();
 
 	int cycle = argc == 2 && strcmp(argv[1], "wifi-cycle") == 0;
 	int boot = argc == 2 && strcmp(argv[1], "boot") == 0;
@@ -558,22 +422,17 @@ int main(int argc, char **argv)
 				status = 0;
 		} else {
 			struct uart_reply reply = {0};
-			struct startup_indicator indicator = {.ready_value = INDICATOR_READY_THRESHOLD};
-			status = ready_probe(fd, &reply, start, boot || service, service ? &indicator : NULL) < 0;
+			struct tc25_modem modem = {0};
+			status = ready_probe(fd, &reply, start, boot || service, service ? &modem : NULL) < 0;
 			if (service) {
-				handle_companion_frames(fd, &reply, 0, &indicator);
+				handle_companion_frames(fd, &reply, 0, &modem);
 				close(guard);
 				guard = -1;
-				if (flock(fd, LOCK_UN) < 0 || monitor_companion(fd, &reply, &indicator) < 0) {
+				if (flock(fd, LOCK_UN) < 0 || monitor_companion(fd, &reply, &modem) < 0) {
 					perror("companion monitor");
 					status = 1;
 				}
-				if (indicator.running) {
-					atomic_store(&indicator.ready_value, -1);
-					pthread_join(indicator.worker, NULL);
-					close(indicator.pb30);
-					close(indicator.pb7);
-				}
+				tc25_modem_stop(&modem);
 			}
 		}
 	}

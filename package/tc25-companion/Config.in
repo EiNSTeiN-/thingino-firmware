@@ -5,6 +5,6 @@ config BR2_PACKAGE_TC25_COMPANION
 	  Query the TC25 companion microcontroller over UART1 and report
 	  the READY reply. Restore the stock PIR mode on normal boot and
 	  when the awake companion reports a mismatch.
-	  Apply the stock fast startup indicator after a matching READY report.
+	  Apply the TC25 startup and awake modem indicators after READY.
 	  Provide an explicit Wi-Fi restart command for the HiChannel module.
-	  Read the local cellular modem's status over USB Ethernet on demand.
+	  Poll the local cellular modem over USB Ethernet and report its status.

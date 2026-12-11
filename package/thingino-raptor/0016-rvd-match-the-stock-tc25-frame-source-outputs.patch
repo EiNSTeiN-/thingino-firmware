@@ -1,0 +1,354 @@
+Subject: [PATCH] Match the stock TC25 frame-source outputs
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+--- a/rvd/rvd.h
++++ b/rvd/rvd.h
+@@ -207,12 +207,18 @@
+ 	pthread_t ivs_tid;
+ 	bool ivs_enabled;
+ 	_Atomic bool ivs_active;
++	bool ivs_group_created;
++	bool ivs_receiving;
+ 	_Atomic bool ivs_motion;
+ 	_Atomic int64_t ivs_motion_ts;
+ 	void *ivs_algo_handle;
+ 	int ivs_grp;
+ 	int ivs_chn;
+ 	int ivs_fs_chn;	    /* framesource channel IVS is bound to */
++	bool tc25_framesources;
++	bool tc25_aux_created;
++	bool tc25_aux_enabled;
++	bool tc25_ivs_bound;
+ 	bool ivs_persondet; /* true = persondet/jzdl algo */
+ 	bool ivs_base_move; /* true = base_move algo (vs move) */
+ 	bool ivs_tc25_motion;
+@@ -236,6 +242,7 @@
+ 
+ /* rvd_pipeline.c */
+ int rvd_pipeline_init(rvd_state_t *st);
++void rvd_tc25_start_aux(rvd_state_t *st);
+ 
+ /* A ring's shm name: "main", "sub", "jpeg<N>" for sensor 0, "s<i>_" + that
+  * for the others. Every producer and lookup goes through this. */
+--- a/rvd/rvd_ivs.c
++++ b/rvd/rvd_ivs.c
+@@ -121,15 +121,16 @@
+ 	st->ivs_grp = IVS_GRP;
+ 	st->ivs_chn = IVS_CHN;
+ 	st->ivs_fs_chn = st->streams[1].fs_chn;
+-	pthread_mutex_init(&st->ivs_det_lock, NULL);
+-	if (rvd_ivs_raw_init(&st->ivs_raw) != 0)
+-		RSS_WARN("IVS: save raw on the JZDL channel unavailable");
+ 
+ 	int ret = RSS_HAL_CALL(st->ops, ivs_create_group, st->hal_ctx, IVS_GRP);
+ 	if (ret != 0) {
+ 		RSS_ERROR("IVS: create group failed: %d", ret);
+ 		return ret;
+ 	}
++	st->ivs_group_created = true;
++	pthread_mutex_init(&st->ivs_det_lock, NULL);
++	if (rvd_ivs_raw_init(&st->ivs_raw) != 0)
++		RSS_WARN("IVS: save raw on the JZDL channel unavailable");
+ 
+ 	atomic_store(&st->ivs_active, true);
+ 	RSS_INFO("IVS: group %d created (bind pending)", IVS_GRP);
+@@ -313,6 +314,7 @@
+ 		RSS_ERROR("IVS: start failed: %d", ret);
+ 		goto err_unreg;
+ 	}
++	st->ivs_receiving = true;
+ 
+ 	atomic_store(&st->ivs_motion, false);
+ 	atomic_store(&st->ivs_motion_ts, 0);
+@@ -348,7 +350,7 @@
+  */
+ void rvd_ivs_stop(rvd_state_t *st)
+ {
+-	if (!atomic_load(&st->ivs_active))
++	if (!st->ivs_algo_handle && !st->ivs_jzdl)
+ 		return;
+ 
+ #ifdef IVS_DETECT
+@@ -364,7 +366,10 @@
+ #endif
+ 
+ 	tc25_persondet_pause(st);
+-	RSS_HAL_CALL(st->ops, ivs_stop, st->hal_ctx, st->ivs_chn);
++	if (st->ivs_receiving) {
++		RSS_HAL_CALL(st->ops, ivs_stop, st->hal_ctx, st->ivs_chn);
++		st->ivs_receiving = false;
++	}
+ 	usleep(500000); /* SDK needs delay after StopRecvPic (vendor sample uses sleep(1)) */
+ 
+ 	if (st->ivs_tc25_person_handle) {
+@@ -406,7 +411,10 @@
+ 	if (!atomic_load(&st->ivs_active))
+ 		return;
+ 	tc25_persondet_pause(st);
+-	RSS_HAL_CALL(st->ops, ivs_stop, st->hal_ctx, st->ivs_chn);
++	if (st->ivs_receiving) {
++		int ret = RSS_HAL_CALL(st->ops, ivs_stop, st->hal_ctx, st->ivs_chn);
++		st->ivs_receiving = ret != RSS_OK;
++	}
+ 	RSS_INFO("IVS: paused");
+ }
+ 
+@@ -414,7 +422,7 @@
+ {
+ 	if (!atomic_load(&st->ivs_active))
+ 		return;
+-	RSS_HAL_CALL(st->ops, ivs_start, st->hal_ctx, st->ivs_chn);
++	st->ivs_receiving = RSS_HAL_CALL(st->ops, ivs_start, st->hal_ctx, st->ivs_chn) == RSS_OK;
+ 	if (st->ivs_tc25_person_handle && st->streams[1].enc_cfg.width == 640 &&
+ 	    st->streams[1].enc_cfg.height == 360) {
+ 		int ret = RSS_HAL_CALL(st->ops, ivs_start, st->hal_ctx, TC25_PERSON_CHN);
+@@ -431,13 +439,14 @@
+  */
+ void rvd_ivs_deinit(rvd_state_t *st)
+ {
+-	if (!atomic_load(&st->ivs_active))
++	if (!st->ivs_group_created)
+ 		return;
+ 
+ 	/* a save raw still waiting for the JZDL thread must leave first */
+ 	rvd_ivs_raw_close(&st->ivs_raw);
+ 	RSS_HAL_CALL(st->ops, ivs_destroy_group, st->hal_ctx, st->ivs_grp);
+ 	pthread_mutex_destroy(&st->ivs_det_lock);
++	st->ivs_group_created = false;
+ 
+ 	atomic_store(&st->ivs_active, false);
+ 	RSS_INFO("IVS: deinitialized");
+--- a/rvd/rvd_frame_loop.c
++++ b/rvd/rvd_frame_loop.c
+@@ -516,8 +516,11 @@
+ 	st->running = running;
+ 
+ 	/* Start per-channel encoder threads */
+-	for (int i = 0; i < st->stream_count; i++)
++	for (int i = 0; i < st->stream_count; i++) {
++		if (i == 1)
++			rvd_tc25_start_aux(st);
+ 		rvd_stream_start(st, i);
++	}
+ 	rvd_extra_attach(st); /* last: every base channel holds its rmem now */
+ 	rvd_apply_flip(st);
+ 
+--- a/rvd/rvd_pipeline.c
++++ b/rvd/rvd_pipeline.c
+@@ -967,6 +967,55 @@
+ 	return sensor_idx * RVD_FS_PER_SENSOR; /* sensor 0→0, sensor 1→3, sensor 2→6 */
+ }
+ 
++enum {
++	TC25_AUX_FS = 1,
++	TC25_SUB_FS = 2,
++	TC25_IVS_OUTPUT = 1,
++};
++
++static void rvd_tc25_create_aux(rvd_state_t *st)
++{
++	const rss_fs_config_t cfg = {
++		.width = 640,
++		.height = 360,
++		.pixfmt = RSS_PIXFMT_NV12,
++		.fps_num = 15,
++		.fps_den = 1,
++		.nr_vbs = 2,
++		.scaler = {.enable = true, .out_width = 640, .out_height = 360},
++	};
++	int ret = RSS_HAL_CALL(st->ops, fs_create_channel, st->hal_ctx, TC25_AUX_FS, &cfg);
++	if (ret != RSS_OK) {
++		RSS_WARN("TC25 auxiliary framesource creation failed: %d", ret);
++		return;
++	}
++	st->tc25_aux_created = true;
++	RSS_HAL_CALL(st->ops, fs_set_fifo, st->hal_ctx, TC25_AUX_FS, 0);
++	RSS_HAL_CALL(st->ops, fs_set_frame_depth, st->hal_ctx, TC25_AUX_FS, 0);
++}
++
++void rvd_tc25_start_aux(rvd_state_t *st)
++{
++	if (!st->tc25_aux_created)
++		return;
++	int ret = RSS_HAL_CALL(st->ops, fs_enable_channel, st->hal_ctx, TC25_AUX_FS);
++	if (ret != RSS_OK) {
++		RSS_WARN("TC25 auxiliary framesource enable failed: %d", ret);
++		RSS_HAL_CALL(st->ops, fs_destroy_channel, st->hal_ctx, TC25_AUX_FS);
++		st->tc25_aux_created = false;
++		return;
++	}
++	st->tc25_aux_enabled = true;
++}
++
++static void rvd_tc25_unbind_ivs(rvd_state_t *st)
++{
++	const rss_cell_t src = {RSS_DEV_FS, TC25_SUB_FS, TC25_IVS_OUTPUT};
++	const rss_cell_t dst = {RSS_DEV_IVS, st->ivs_grp, 0};
++	RSS_HAL_CALL(st->ops, unbind, st->hal_ctx, &src, &dst);
++	st->tc25_ivs_bound = false;
++}
++
+ /*
+  * Ring name an extra stream may take: short, [a-z0-9_], and not one that
+  * a base stream, a JPEG channel, audio or another sensor's prefix uses.
+@@ -1408,6 +1457,14 @@
+ 	int sub_h = def_h > 360 ? 360 : def_h / 2;
+ 	st->stream_count = 0;
+ 	int enc_grp_counter = 0; /* sequential encoder group assignment */
++#ifdef PLATFORM_T31
++	st->tc25_framesources =
++		st->sensor_count == 1 && st->ops->ivs_create_tc25_motion &&
++		rss_config_get_bool(cfg, "stream1", "enabled", true) &&
++		rss_config_get_bool(cfg, "motion", "enabled", false) &&
++		rss_config_get_bool(cfg, "motion", "tc25_stock_framesources", false) &&
++		strcmp(rss_config_get_str(cfg, "motion", "algorithm", ""), "tc25") == 0;
++#endif
+ 
+ 	for (int s = 0; s < st->sensor_count; s++) {
+ 		int fs_base = fs_base_channel(s);
+@@ -1445,7 +1502,7 @@
+ 			si = st->stream_count;
+ 			load_stream_config(cfg, sub_sect, &st->streams[si], sub_w, sub_h,
+ 					   sensor_fps, 1000000);
+-			st->streams[si].fs_chn = fs_base + 1;
++			st->streams[si].fs_chn = st->tc25_framesources ? TC25_SUB_FS : fs_base + 1;
+ 			st->streams[si].chn = enc_grp_counter++;
+ 			st->streams[si].sensor_idx = s;
+ 			rss_strlcpy(st->streams[si].ring_type, "sub",
+@@ -1593,6 +1650,11 @@
+ 					snprintf(sect, sizeof(sect), "sensor%d_stream%d", s, local);
+ 				if (!rss_config_get_bool(cfg, sect, "enabled", false))
+ 					continue;
++				if (st->tc25_framesources && local == TC25_SUB_FS) {
++					RSS_WARN("[%s]: framesource %d is used by the TC25 substream",
++						 sect, local);
++					continue;
++				}
+ 				if (st->stream_count >= RVD_MAX_STREAMS ||
+ 				    st->extra_count >= RVD_MAX_EXTRA) {
+ 					RSS_WARN("[%s]: no stream slot left, skipped", sect);
+@@ -1713,6 +1775,8 @@
+ 		if (st->streams[i].is_jpeg)
+ 			continue;
+ 		int fsc = st->streams[i].fs_chn;
++		if (st->tc25_framesources && fsc == TC25_SUB_FS)
++			rvd_tc25_create_aux(st);
+ 		ret = RSS_HAL_CALL(st->ops, fs_create_channel, st->hal_ctx, fsc,
+ 				   &st->streams[i].fs_cfg);
+ 		if (ret != RSS_OK) {
+@@ -1826,8 +1890,13 @@
+ 	 * The SDK aborts if frames arrive at an IVS group with no channel. */
+ 	if (st->ivs_active) {
+ 		int ivs_ret = rvd_ivs_start(st);
+-		if (ivs_ret != RSS_OK)
++		if (ivs_ret != RSS_OK) {
+ 			RSS_WARN("IVS start failed: %d (motion detection disabled)", ivs_ret);
++			if (st->tc25_ivs_bound) {
++				rvd_tc25_unbind_ivs(st);
++				rvd_ivs_deinit(st);
++			}
++		}
+ 	}
+ 
+ 	/* FS enable + encoder start deferred to rvd_stream_start()
+@@ -1851,6 +1920,17 @@
+  * Ctrl commands call them individually for per-stream hot restart.
+  * ================================================================ */
+ 
++static void rvd_stream_unbind(rvd_state_t *st, int idx)
++{
++	int len = st->bind_chain_len[idx];
++	for (int j = len - 1; j > 0; j--)
++		RSS_HAL_CALL(st->ops, unbind, st->hal_ctx, &st->bind_chain[idx][j - 1],
++			     &st->bind_chain[idx][j]);
++	st->bind_chain_len[idx] = 0;
++	if (st->tc25_ivs_bound && st->streams[idx].fs_chn == TC25_SUB_FS)
++		rvd_tc25_unbind_ivs(st);
++}
++
+ /* Find the encoder group of the video stream that owns a given FS channel */
+ static int find_video_group(rvd_state_t *st, int fs_chn)
+ {
+@@ -2051,8 +2131,19 @@
+ 		int chain_len = 0;
+ 
+ 		chain[chain_len++] = (rss_cell_t){RSS_DEV_FS, s->fs_chn, 0};
+-		if (s->fs_chn == st->ivs_fs_chn && st->ivs_active)
+-			chain[chain_len++] = (rss_cell_t){RSS_DEV_IVS, st->ivs_grp, 0};
++		if (s->fs_chn == st->ivs_fs_chn && st->ivs_active) {
++			const rss_cell_t ivs = {RSS_DEV_IVS, st->ivs_grp, 0};
++			if (st->tc25_framesources) {
++				const rss_cell_t src = {RSS_DEV_FS, TC25_SUB_FS, TC25_IVS_OUTPUT};
++				int ivs_ret = RSS_HAL_CALL(st->ops, bind, st->hal_ctx, &src, &ivs);
++				st->tc25_ivs_bound = ivs_ret == RSS_OK;
++				if (!st->tc25_ivs_bound)
++					RSS_WARN("TC25 IVS output bind failed (%d), using the video chain",
++						 ivs_ret);
++			}
++			if (!st->tc25_ivs_bound)
++				chain[chain_len++] = ivs;
++		}
+ 		if (st->osd_enabled && !s->no_osd &&
+ 		    (!st->use_isp_osd || s->fs_chn % RVD_FS_PER_SENSOR != 0))
+ 			chain[chain_len++] = (rss_cell_t){RSS_DEV_OSD, s->chn, 0};
+@@ -2088,8 +2179,7 @@
+ 		rvd_stream_enable_refmode(st, idx);
+ 		RSS_DEBUG("stream%d ring: reused", idx);
+ 	} else {
+-		int local = s->fs_chn - fs_base_channel(s->sensor_idx);
+-		bool is_main = (local != 1); /* extra streams size like main */
++		bool is_main = s->is_extra || strcmp(s->ring_type, "main") == 0;
+ 		char ring_name[24];
+ 
+ 		if (s->is_jpeg) {
+@@ -2224,6 +2314,8 @@
+ 		return ret;
+ 	}
+ fail_bind:
++	if (!s->is_jpeg)
++		rvd_stream_unbind(st, idx);
+ 	if (st->osd_enabled && !s->is_jpeg && !s->no_osd) {
+ 		pthread_mutex_lock(&st->osd_lock);
+ 		rvd_osd_deinit_stream(st, idx);
+@@ -2288,13 +2380,8 @@
+ 	}
+ 
+ 	/* Unbind chain in reverse */
+-	if (!s->is_jpeg) {
+-		int len = st->bind_chain_len[idx];
+-		for (int j = len - 1; j > 0; j--)
+-			RSS_HAL_CALL(st->ops, unbind, st->hal_ctx, &st->bind_chain[idx][j - 1],
+-				     &st->bind_chain[idx][j]);
+-		st->bind_chain_len[idx] = 0;
+-	}
++	if (!s->is_jpeg)
++		rvd_stream_unbind(st, idx);
+ 
+ 	/* OSD region teardown (under lock — OSD thread may be running) */
+ 	if (st->osd_enabled && !s->is_jpeg && !s->no_osd) {
+@@ -2509,8 +2596,7 @@
+ void rvd_pipeline_deinit(rvd_state_t *st)
+ {
+ 	/* IVS stop: StopRecvPic + UnRegister + DestroyChn (before FS disable) */
+-	if (st->ivs_active)
+-		rvd_ivs_stop(st);
++	rvd_ivs_stop(st);
+ 
+ 	/* Tear down all streams in reverse order */
+ 	for (int i = st->stream_count - 1; i >= 0; i--)
+@@ -2525,8 +2611,12 @@
+ 	}
+ 
+ 	/* IVS group destroy — after unbind (SDK requirement) */
+-	if (st->ivs_active)
+-		rvd_ivs_deinit(st);
++	rvd_ivs_deinit(st);
++
++	if (st->tc25_aux_enabled)
++		RSS_HAL_CALL(st->ops, fs_disable_channel, st->hal_ctx, TC25_AUX_FS);
++	if (st->tc25_aux_created)
++		RSS_HAL_CALL(st->ops, fs_destroy_channel, st->hal_ctx, TC25_AUX_FS);
+ 
+ 	/* Destroy framesource channels (Layer 1 — only on full shutdown;
+ 	 * NOTSUP from a graphless backend is fine) */

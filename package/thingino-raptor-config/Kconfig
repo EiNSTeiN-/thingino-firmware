@@ -2042,6 +2042,22 @@ config RAPTOR_MOTION_ALGORITHM
 	default ""
 
 choice
+	prompt "tc25_stock_framesources (use stock TC25 frame sources and IVS output, default false)"
+	default RAPTOR_MOTION_TC25_STOCK_FRAMESOURCES_DEFAULT
+	depends on RAPTOR_ENV_SOC_FAMILY = "t31"
+
+config RAPTOR_MOTION_TC25_STOCK_FRAMESOURCES_DEFAULT
+	bool "default"
+
+config RAPTOR_MOTION_TC25_STOCK_FRAMESOURCES_TRUE
+	bool "true"
+
+config RAPTOR_MOTION_TC25_STOCK_FRAMESOURCES_FALSE
+	bool "false"
+
+endchoice
+
+choice
 	prompt "tc25_persondet (run PersonDet alongside TC25 pixel motion, default false)"
 	default RAPTOR_MOTION_TC25_PERSONDET_DEFAULT
 	depends on RAPTOR_ENV_IVS_DETECT = "y"

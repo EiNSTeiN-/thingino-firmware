@@ -2,4 +2,7 @@
 
 [ "$1" = start ] || exit 0
 
-(/usr/sbin/tc25-companion 2>&1 | logger -t tc25-companion) &
+(
+	flock -n 9 || exit 0
+	/usr/sbin/tc25-companion 2>&1 | logger -t tc25-companion
+) 9>>/run/lock/tc25-companion.lock &

@@ -15,6 +15,7 @@
 #define READY_DATA_SIZE 6
 #define READY_REPLY_MIN (READY_DATA_SIZE + 4)
 #define READY_TIMEOUT_MS (501 * 50)
+#define WIFI_POWER_OFF_SECONDS 2
 
 static int serial_setup(int fd)
 {
@@ -68,15 +69,14 @@ static int wait_for_port(int fd, short events, int64_t deadline)
 	}
 }
 
-static int send_ready(int fd, int64_t deadline)
+static int send_frame(int fd, const uint8_t *frame, size_t length, int64_t deadline)
 {
-	static const uint8_t request[] = {0x7b, 0x04, 0xee, 0x6e};
 	size_t sent = 0;
 
-	while (sent < sizeof(request)) {
+	while (sent < length) {
 		if (wait_for_port(fd, POLLOUT, deadline) < 0)
 			return -1;
-		ssize_t count = write(fd, request + sent, sizeof(request) - sent);
+		ssize_t count = write(fd, frame + sent, length - sent);
 		if (count < 0 && (errno == EINTR || errno == EAGAIN))
 			continue;
 		if (count < 0)
@@ -134,28 +134,57 @@ static int read_ready(int fd, uint8_t *data, int64_t deadline)
 	return -1;
 }
 
-int main(void)
+static int ready_probe(int fd, int64_t deadline)
 {
+	static const uint8_t request[] = {0x7b, 0x04, 0xee, 0x6e};
+	uint8_t data[READY_DATA_SIZE];
+
+	if (send_frame(fd, request, sizeof(request), deadline) < 0 || read_ready(fd, data, deadline) < 0)
+		return -1;
+	printf("READY response %02x %02x %02x %02x %02x %02x\n",
+	       data[0], data[1], data[2], data[3], data[4], data[5]);
+	return 0;
+}
+
+static int wifi_cycle(int fd, int64_t deadline)
+{
+	static const uint8_t power_off[] = {0x7b, 0x05, 0x8a, 0x00, 0x0b};
+	static const uint8_t power_on[] = {0x7b, 0x05, 0x8a, 0x01, 0x0a};
+
+	if (send_frame(fd, power_off, sizeof(power_off), deadline) < 0 || tcdrain(fd) < 0)
+		return -1;
+	for (unsigned int seconds = WIFI_POWER_OFF_SECONDS; seconds;)
+		seconds = sleep(seconds);
+	if (send_frame(fd, power_on, sizeof(power_on), deadline) < 0)
+		return -1;
+	return tcdrain(fd);
+}
+
+int main(int argc, char **argv)
+{
+	int cycle = argc == 2 && strcmp(argv[1], "wifi-cycle") == 0;
+
+	if (argc != 1 && !cycle) {
+		fprintf(stderr, "Usage: tc25-companion [wifi-cycle]\n");
+		return 2;
+	}
+
 	int fd = open(UART, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
 	if (fd < 0) {
 		perror(UART);
 		return 1;
 	}
 	int status = 1;
-	uint8_t data[READY_DATA_SIZE];
 
 	if (flock(fd, LOCK_EX | LOCK_NB) < 0 || serial_setup(fd) < 0) {
 		perror(UART);
 	} else {
 		int64_t start = monotonic_ms();
 		int64_t deadline = start + READY_TIMEOUT_MS;
-		if (start < 0 || send_ready(fd, deadline) < 0 || read_ready(fd, data, deadline) < 0) {
-			perror("companion READY");
-		} else {
-			printf("READY response %02x %02x %02x %02x %02x %02x\n",
-			       data[0], data[1], data[2], data[3], data[4], data[5]);
+		if (start < 0 || (cycle ? wifi_cycle(fd, deadline) : ready_probe(fd, deadline)) < 0)
+			perror(cycle ? "companion Wi-Fi power" : "companion READY");
+		else
 			status = 0;
-		}
 	}
 	close(fd);
 	return status;

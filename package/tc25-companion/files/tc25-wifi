@@ -1,0 +1,55 @@
+#!/bin/sh
+
+fail() {
+	printf 'tc25-wifi: %s\n' "$1" >&2
+	exit 1
+}
+
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ] || [ "$1" != restart ]; then
+	printf 'Usage: tc25-wifi restart [hichannel.ko]\n' >&2
+	exit 2
+fi
+
+module=${2:-/opt/tc25/hichannel.ko}
+case "$module" in
+	/*) ;;
+	*) module="$PWD/$module" ;;
+esac
+
+msc1=/sys/bus/platform/devices/jzmmc_v1.2.1
+present=$msc1/present
+
+has_card() {
+	for card in "$msc1"/mmc_host/mmc*/mmc*:*; do
+		[ -d "$card" ] && return 0
+	done
+	return 1
+}
+
+if [ ! -f "$module" ] || [ ! -r "$module" ]; then
+	fail "cannot read $module"
+fi
+vermagic=$(modinfo -F vermagic "$module" 2>/dev/null)
+[ "${vermagic%% *}" = "$(uname -r)" ] || fail "module does not match the running kernel"
+if [ ! -r "$present" ] || [ ! -w "$present" ]; then
+	fail "MSC1 manual detection is unavailable"
+fi
+
+exec 9>>/run/lock/tc25-companion.lock
+flock -n 9 || fail "companion is busy"
+
+if [ -d /sys/module/hichannel ]; then
+	rmmod hichannel || fail "could not unload HiChannel"
+fi
+
+if [ "$(cat "$present")" != N ] || has_card; then
+	printf 'REMOVE\n' >"$present" || fail "MSC1 removal request failed"
+	for _ in 1 2 3 4 5; do
+		has_card || break
+		sleep 1
+	done
+	has_card && fail "MSC1 card did not detach"
+fi
+
+/usr/sbin/tc25-companion wifi-cycle || fail "companion Wi-Fi power request failed"
+insmod "$module" irq_gpio=9 || fail "could not load HiChannel after the power cycle"

@@ -1,6 +1,7 @@
 config BR2_PACKAGE_TC25_COMPANION
-	bool "UbiA TC25 companion READY probe"
+	bool "UbiA TC25 companion tools"
 	depends on BR2_INGENIC_SOC_MODEL = "t31zx"
 	help
 	  Query the TC25 companion microcontroller over UART1 and report
 	  the READY reply. Start the probe in the background on normal boot.
+	  Provide an explicit Wi-Fi restart command for the HiChannel module.

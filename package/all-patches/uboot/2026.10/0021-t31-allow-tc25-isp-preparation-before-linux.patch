@@ -1,0 +1,81 @@
+From: Francois Chagnon <fc@francoischagnon.net>
+Subject: [PATCH] MIPS: allow TC25 ISP preparation before a normal Linux boot
+
+Expose the Zeratul sensor and RISC-V setup as a separate command so the
+camera can use its usual kernel and SquashFS boot path after the early
+sensor setup. The TC25's reset, MCLK and light input come from the
+stock firmware. Enable these pins on the TC25 fast-start configuration.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+---
+diff --git a/arch/mips/dts/t31x-isvp-u-boot.dtsi b/arch/mips/dts/t31x-isvp-u-boot.dtsi
+--- a/arch/mips/dts/t31x-isvp-u-boot.dtsi
++++ b/arch/mips/dts/t31x-isvp-u-boot.dtsi
+@@ -1,5 +1,31 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ #include "t31-isvp-uboot-common.dtsi"
++
++#if defined(CONFIG_T31_TC25_BOOT_PAD_CONFIG) && defined(CONFIG_XBURST_ZRT_FAST_START)
++#include <dt-bindings/gpio/gpio.h>
++
++/ {
++	aliases {
++		i2c0 = &i2c0;
++	};
++};
++
++&zeratul {
++	pinctrl-names = "default";
++	pinctrl-0 = <&pins_cim_dvp &pins_cim_mclk>;
++	io-channels = <&adc 0>;
++	reset-gpios = <&gpa 18 GPIO_ACTIVE_LOW>;
++	status = "okay";
++};
++
++&i2c0 {
++	status = "okay";
++};
++
++&adc {
++	status = "okay";
++};
++#endif
+ 
+ #if defined(CONFIG_SPL_MMC)
+ / {
+diff --git a/arch/mips/mach-xburst/cmd_zrt.c b/arch/mips/mach-xburst/cmd_zrt.c
+--- a/arch/mips/mach-xburst/cmd_zrt.c
++++ b/arch/mips/mach-xburst/cmd_zrt.c
+@@ -133,10 +133,32 @@
+ 	return CMD_RET_FAILURE;
+ }
+ 
++static int do_zrt_prepare(struct cmd_tbl *cmdtp, int flag, int argc,
++			  char *const argv[])
++{
++	struct zrt_tag tag;
++	int ret;
++
++	if (zrt_read_tag(&tag))
++		return CMD_RET_FAILURE;
++
++	ret = zrt_fast_start(&tag);
++	if (ret) {
++		printf("zrt: fast start error: %d\n", ret);
++		return CMD_RET_FAILURE;
++	}
++
++	zrt_fast_start_handover();
++	puts("zrt: fast start prepared\n");
++	return CMD_RET_SUCCESS;
++}
++
+ U_BOOT_LONGHELP(zrt,
+ 	"info - show the Zeratul tag\n"
++	"zrt prepare - start imaging before a normal Linux boot\n"
+ 	"zrt boot [1|2] - boot the tag's system (slot 1, then slot 2)");
+ 
+ U_BOOT_CMD_WITH_SUBCMDS(zrt, "Ingenic Zeratul tag boot", zrt_help_text,
+ 	U_BOOT_SUBCMD_MKENT(info, 1, 1, do_zrt_info),
++	U_BOOT_SUBCMD_MKENT(prepare, 1, 0, do_zrt_prepare),
+ 	U_BOOT_SUBCMD_MKENT(boot, 2, 0, do_zrt_boot));

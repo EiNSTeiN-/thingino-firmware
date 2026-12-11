@@ -1,0 +1,79 @@
+Subject: [PATCH] hichannel: match the TC25 SDIO probe retry window
+
+The stock TC25 HiChannel module waits for the function to bind for
+1000 ticks at HZ=100, up to three times. Each elapsed wait is
+followed by another call to the manual MSC1 detection path.
+
+Keep one driver registration and completion for the whole retry
+window so a late binding is accepted. After the final wait, detach
+the host instead of issuing a rescan with no remaining wait.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+--- a/sdio/sdio_host.c
++++ b/sdio/sdio_host.c
+@@ -14,6 +14,7 @@
+ #include "hi_types.h"
+ #include <linux/delay.h>
+ #include <linux/interrupt.h>
++#include <linux/jiffies.h>
+ #include <linux/gpio.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/mmc/sdio.h>
+@@ -37,9 +38,9 @@
+ #define FUNC_NUM_SHIFT_BIT          28
+ #define REGISTER_ADDR_SHIFT_BIT     9
+ 
+-#define SDIO_PROBLE_TIMES           2  //sdio detect cnt
++#define SDIO_PROBE_ATTEMPTS         3
+ #define DELAY_10_US                 10
+-#define TIMEOUT_MUTIPLE_10          2  //2S
++#define SDIO_PROBE_TIMEOUT_MS       10000
+ #define TIMEOUT_MUTIPLE_5           5
+ #define HCC_TASK_RX_ISR_NAME        "rx_isr"
+ #define HCC_TASK_RX_ISR_PRIO        3
+@@ -1100,6 +1101,7 @@
+ 
+ static int oal_sdio_func_probe(int sdio_dev_num)
+ {
++    int attempt;
+     int ret;
+ 
+     oal_init_completion(&g_sdio_driver_complete);
+@@ -1107,22 +1109,25 @@
+     if (ret)
+         return ret;
+ 
+-    ret = jzmmc_manual_detect(sdio_dev_num, 1);
+-    if (ret)
+-        goto unregister_driver;
+-
+-    if (oal_wait_for_completion_timeout(&g_sdio_driver_complete,
+-                                        TIMEOUT_MUTIPLE_10 * HZ))
+-        return 0;
++    /* The stock TC25 waits 1000 ticks at 100 Hz before each retry. */
++    for (attempt = 0; attempt < SDIO_PROBE_ATTEMPTS; attempt++) {
++        ret = jzmmc_manual_detect(sdio_dev_num, 1);
++        if (ret)
++            goto unregister_driver;
++
++        if (oal_wait_for_completion_timeout(&g_sdio_driver_complete,
++                                             msecs_to_jiffies(SDIO_PROBE_TIMEOUT_MS)))
++            return 0;
++    }
+ 
+-    pr_err("hichannel: no Hi3861L SDIO function after MSC%d rescan\n", sdio_dev_num);
++    pr_err("hichannel: no Hi3861L SDIO function after %d MSC%d scans\n",
++           SDIO_PROBE_ATTEMPTS, sdio_dev_num);
+     ret = -ENODEV;
+-    sdio_unregister_driver(&oal_sdio_driver);
+-    jzmmc_manual_detect(sdio_dev_num, 0);
+-    return ret;
+ 
+ unregister_driver:
+     sdio_unregister_driver(&oal_sdio_driver);
++    if (attempt)
++        jzmmc_manual_detect(sdio_dev_num, 0);
+     return ret;
+ }
+ 

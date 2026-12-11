@@ -251,6 +251,15 @@ OUTPUT_DIR ?= $(OUTPUT_ROOT_DIR)/$(GIT_BRANCH)
 endif
 export OUTPUT_DIR
 
+ifeq ($(CAMERA),ubia_tc25_t31zx_gc4653)
+# Read-only stock input, staged as the final overlay in this output directory.
+export TC25_STOCK_DUMP
+TC25_SENSOR_INPUTS := $(OUTPUT_DIR)/tc25-sensors/inputs.sha256
+TC25_SENSOR_OVERLAY := $(abspath $(OUTPUT_DIR)/tc25-sensors/overlay)
+TC25_LEGACY_OVERLAYS := $(THINGINO_USER_OVERLAY_DIRS)
+THINGINO_USER_OVERLAY_DIRS += $(TC25_SENSOR_OVERLAY)
+endif
+
 ifneq ($(filter $(THINGINO_LOG_TARGETS),$(CURRENT_TARGETS)),)
 THINGINO_LOG_BASENAME := $(shell printf '%s' "$(CURRENT_TARGETS)" | tr ' /' '__' | tr -cd 'A-Za-z0-9._-')
 THINGINO_LOG_DIR = $(OUTPUT_DIR)/logs

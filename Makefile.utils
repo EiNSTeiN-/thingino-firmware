@@ -200,8 +200,28 @@ $(FIRMWARE_BIN_FULL): $(U_BOOT_BIN) $(UB_ENV_BIN) $(DATA_BIN) $(KERNEL_BIN) $(RO
 	fi
 endif
 
+ifneq ($(TC25_SENSOR_INPUTS),)
+.PHONY: tc25-refresh-sensors tc25-check-sensors br-rootfs-squashfs
+
+# Read the source on every invocation, including when reusing a build tree.
+# The script only updates the stamp when the installed content changes.
+$(TC25_SENSOR_INPUTS): tc25-refresh-sensors
+	python3 $(SCRIPTS_DIR)/prepare_tc25_sensors.py stage "$@" \
+		--dump "$${TC25_STOCK_DUMP}" $(foreach dir,$(TC25_LEGACY_OVERLAYS),--overlay "$(dir)")
+
+br-rootfs-squashfs: check-config $(TC25_SENSOR_INPUTS)
+	@$(TEAL) "$@"
+	$(BR2_MAKE) rootfs-squashfs
+
+tc25-check-sensors: $(ROOTFS_BIN) $(TC25_SENSOR_INPUTS)
+	python3 $(SCRIPTS_DIR)/prepare_tc25_sensors.py check-squashfs "$(TC25_SENSOR_INPUTS)" \
+		"$(HOST_DIR)/bin/unsquashfs" "$(ROOTFS_BIN)"
+
+$(FIRMWARE_BIN_FULL): | tc25-check-sensors
+endif
+
 # create data partition image (merged config + extras, single overlay)
-$(DATA_BIN): $(ROOTFS_BIN) $(U_BOOT_BIN)
+$(DATA_BIN): $(ROOTFS_BIN) $(U_BOOT_BIN) $(TC25_SENSOR_INPUTS)
 	@$(TEAL) "$@"
 	# JFFS2 needs 5 erase blocks and the data partition is only the flash
 	# tail, so a rootfs that grew too far leaves an overlay that cannot mount.
@@ -228,8 +248,11 @@ $(DATA_BIN): $(ROOTFS_BIN) $(U_BOOT_BIN)
 	# Both overlay drivers use upperdir=DATA/root, so seed under root/, not
 	# at the partition root.
 	for dir in $(THINGINO_USER_OVERLAY_DIRS); do \
-		$(RSYNC) --archive "$$dir"/ $(OUTPUT_DIR)/data/overlay/root/; \
+		$(RSYNC) --archive $(if $(TC25_SENSOR_INPUTS),--checksum) "$$dir"/ $(OUTPUT_DIR)/data/overlay/root/ || exit 1; \
 	done
+ifneq ($(TC25_SENSOR_INPUTS),)
+	cd "$(OUTPUT_DIR)/data/overlay/root/usr/share/sensor" && sha256sum --check "$(abspath $(TC25_SENSOR_INPUTS))"
+endif
 	# delete stub files
 	find $(OUTPUT_DIR)/data/overlay/root -name ".*keep" -o -name ".empty" -delete
 	# add user opt files into the overlay (they'll be at /opt at runtime,
@@ -258,7 +281,7 @@ CAMERA_JSON_DIR := $(wildcard $(BR2_EXTERNAL)/$(CAMERA_SUBDIR)/$(CAMERA))
 CAMERA_JSON_INPUTS := $(CAMERA_JSON_DIR) $(wildcard $(addsuffix /thingino.json,$(CAMERA_JSON_DIR)))
 
 # Rebuild the rootfs when the kernel or the baked board defaults change.
-$(ROOTFS_BIN): $(KERNEL_BIN) $(BR2_EXTERNAL)/configs/common.thingino.json $(CAMERA_JSON_INPUTS)
+$(ROOTFS_BIN): $(KERNEL_BIN) $(BR2_EXTERNAL)/configs/common.thingino.json $(CAMERA_JSON_INPUTS) $(TC25_SENSOR_INPUTS)
 	@$(TEAL) "$@"
 	rm -f $(U_BOOT_ENV_TXT)
 	$(call thingino_run_build,$(BR2_MAKE) $(BR2_MAKE_JOBS) host-libyaml host-uboot-tools)

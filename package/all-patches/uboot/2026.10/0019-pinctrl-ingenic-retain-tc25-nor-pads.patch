@@ -1,0 +1,31 @@
+Subject: [PATCH] pinctrl: ingenic: retain the TC25 quad NOR pads
+
+The TC25 stock loader keeps PA25 and PA26 in the SFC function with
+their reset pull-ups enabled. The board's TPL already releases the
+other sides of those shared pads, PB15 and PB16.
+
+Skip the shared-pad release in the pinctrl probe when the TC25 boot
+pad configuration is selected. The usual T31ZX/ZL probe releases
+PA25 and PA26 for boards that use their GPIO aliases.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/drivers/pinctrl/pinctrl-ingenic.c b/drivers/pinctrl/pinctrl-ingenic.c
+--- a/drivers/pinctrl/pinctrl-ingenic.c
++++ b/drivers/pinctrl/pinctrl-ingenic.c
+@@ -589,11 +589,14 @@ static int ingenic_pinctrl_probe(struct udevice *dev)
+ 	 * The bootrom leaves the SFC side of a shared ball in its SFC
+ 	 * function, which holds the ball against the board's GPIO. The SPL
+ 	 * and U-Boot drive the SFC 4-wire and never need it; Linux re-muxes
+ 	 * it if it runs the flash wider.
++	 *
++	 * The TC25 uses the SFC side and releases the GPIO side in TPL.
+ 	 */
+-	if (c->shared_balls && c->shared_balls()) {
++	if (!IS_ENABLED(CONFIG_T31_TC25_BOOT_PAD_CONFIG) &&
++	    c->shared_balls && c->shared_balls()) {
+ 		unsigned int i;
+ 
+ 		for (i = 0; i < c->nshared; i++)
+ 			ingenic_release_pin(p, c->shared[i].partner);
+ 	}

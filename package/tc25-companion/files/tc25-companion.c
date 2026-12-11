@@ -35,6 +35,10 @@
 /* Give the monitor's short serial read/write a chance to finish. */
 #define UART_LOCK_RETRY_US 20000
 #define WIFI_POWER_OFF_SECONDS 2
+#define RESET_INPUT "/sys/class/gpio/gpio46/value"
+#define RESET_ENABLE "/etc/tc25-reset-button.enabled"
+/* The stock worker samples once per second and acts on the fourth low. */
+#define RESET_HOLD_SAMPLES 4
 
 struct uart_reply {
 	uint8_t bytes[UINT8_MAX];
@@ -378,19 +382,72 @@ static int wifi_load(const char *path)
 	return status;
 }
 
+static int monitor_reset_button(void)
+{
+	int fd = open(RESET_INPUT, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		perror(RESET_INPUT);
+		return 1;
+	}
+	int enabled = access(RESET_ENABLE, F_OK) == 0;
+	int seen_high = 0;
+	unsigned low_samples = 0;
+	for (;;) {
+		char value;
+		ssize_t count = pread(fd, &value, 1, 0);
+		if (count < 0 && errno == EINTR)
+			continue;
+		if (count != 1 || (value != '0' && value != '1')) {
+			if (count >= 0)
+				errno = EIO;
+			perror(RESET_INPUT);
+			break;
+		}
+		if (value == '1') {
+			if (!seen_high) {
+				puts(enabled ? "PB14 idle high, reset enabled" : "PB14 idle high, monitoring only");
+				fflush(stdout);
+			}
+			seen_high = 1;
+			low_samples = 0;
+		} else if (seen_high && low_samples < RESET_HOLD_SAMPLES) {
+			low_samples++;
+			printf("PB14 low sample %u of %u\n", low_samples, RESET_HOLD_SAMPLES);
+			fflush(stdout);
+			if (low_samples == RESET_HOLD_SAMPLES) {
+				puts(enabled ? "PB14 reset hold detected, invoking firstboot" : "PB14 reset hold detected");
+				fflush(stdout);
+				if (enabled) {
+					close(fd);
+					execl("/usr/sbin/firstboot", "firstboot", "-f", (char *)NULL);
+					perror("firstboot");
+					return 1;
+				}
+			}
+		}
+		struct timespec delay = {.tv_sec = 1};
+		while (nanosleep(&delay, &delay) < 0 && errno == EINTR)
+			;
+	}
+	close(fd);
+	return 1;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc == 3 && strcmp(argv[1], "wifi-load") == 0)
 		return wifi_load(argv[2]);
 	if (argc == 2 && strcmp(argv[1], "modem-status") == 0)
 		return tc25_modem_status();
+	if (argc == 2 && strcmp(argv[1], "reset-button") == 0)
+		return monitor_reset_button();
 
 	int cycle = argc == 2 && strcmp(argv[1], "wifi-cycle") == 0;
 	int boot = argc == 2 && strcmp(argv[1], "boot") == 0;
 	int service = argc == 2 && strcmp(argv[1], "service") == 0;
 
 	if (argc != 1 && !boot && !cycle && !service) {
-		fprintf(stderr, "Usage: tc25-companion [boot|wifi-cycle|wifi-load MODULE|modem-status]\n");
+		fprintf(stderr, "Usage: tc25-companion [boot|wifi-cycle|wifi-load MODULE|modem-status|reset-button]\n");
 		return 2;
 	}
 

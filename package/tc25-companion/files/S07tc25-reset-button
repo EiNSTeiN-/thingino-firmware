@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+daemon=/usr/sbin/tc25-companion
+pidfile=/run/tc25-reset-button.pid
+
+case "${1:-}" in
+	start)
+		start-stop-daemon -S -q -m -p "$pidfile" -x "$daemon" -- reset-button 2>&1 | logger -t tc25-reset-button &
+		;;
+	stop)
+		start-stop-daemon -K -q -p "$pidfile" -x "$daemon" || true
+		rm -f "$pidfile"
+		;;
+esac

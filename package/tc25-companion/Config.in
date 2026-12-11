@@ -8,3 +8,4 @@ config BR2_PACKAGE_TC25_COMPANION
 	  Apply the TC25 startup and awake modem indicators after READY.
 	  Provide an explicit Wi-Fi restart command for the HiChannel module.
 	  Poll the local cellular modem over USB Ethernet and report its status.
+	  Monitor the TC25 reset input with its stock sampling interval.

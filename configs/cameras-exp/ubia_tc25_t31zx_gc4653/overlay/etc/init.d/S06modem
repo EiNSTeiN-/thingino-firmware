@@ -13,10 +13,18 @@ fi
 
 # Requesting PB25 through sysfs would clear its stock pull-up.
 vbus=/sys/class/gpio/gpio57/value
+vbus_enabled=0
 if [ -r "$vbus" ]; then
-	[ "$(cat "$vbus")" = 1 ] || exit 0
-else
-	[ "$(jct /etc/thingino.json get gpio.usb_en.active_on_boot 2>/dev/null)" = preserve ] || exit 0
+	vbus_enabled=$(cat "$vbus")
+elif [ "$(jct /etc/thingino.json get gpio.usb_en.active_on_boot 2>/dev/null)" = preserve ]; then
+	vbus_enabled=1
 fi
 
-gpio high 6
+status=0
+if [ "$vbus_enabled" = 1 ]; then
+	gpio high 6 || status=$?
+fi
+
+# The stock userspace write sets PB30 high after configuring DTR.
+gpio high 62 || status=$?
+exit "$status"

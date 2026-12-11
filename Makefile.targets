@@ -206,6 +206,7 @@ ifneq ($(wildcard $(BR2_EXTERNAL)/local.mk),)
 CONFIG_INPUT_FILES += $(BR2_EXTERNAL)/local.mk
 endif
 CONFIG_INPUT_FILES += $(THINGINO_USER_MK_FILES)
+CONFIG_INPUT_FILES += $(TC25_FASTSTART_KERNEL_CONFIG) $(TC25_FASTSTART_UBOOT_CONFIG)
 # The kernel pin (branch, hash, tarball URL) is written into .config, so a
 # change to the vendor kernel map has to regenerate it too.
 CONFIG_INPUT_FILES += $(wildcard $(BR2_EXTERNAL)/kernels/$(SOC_VENDOR).mk)
@@ -214,6 +215,8 @@ CONFIG_INPUT_FILES += $(wildcard $(BR2_EXTERNAL)/kernels/$(SOC_VENDOR).mk)
 define config_needs_regen
 $(shell \
 	if [ ! -f $(OUTPUT_DIR)/.config ] || [ ! -f $(CONFIG_DEPS_FILE) ]; then \
+		echo "yes"; \
+	elif ! grep -Fqx "CONFIG_INPUT_FILES = $(strip $(CONFIG_INPUT_FILES))" $(CONFIG_DEPS_FILE); then \
 		echo "yes"; \
 	else \
 		for file in $(CONFIG_INPUT_FILES); do \
@@ -346,12 +349,15 @@ endif
 		echo 'BR2_LINUX_KERNEL_CUSTOM_REPO_URL="$(KERNEL_SITE)"' >> $(OUTPUT_DIR)/.config; \
 		echo 'BR2_LINUX_KERNEL_CUSTOM_REPO_VERSION="$(KERNEL_HASH)"' >> $(OUTPUT_DIR)/.config; \
 	fi
+ifneq ($(TC25_FASTSTART_KERNEL_CONFIG),)
+	sed -i 's|^\(BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES=".*\)"$$|\1 $(TC25_FASTSTART_KERNEL_CONFIG)"|' $(OUTPUT_DIR)/.config
+endif
 	cp $(OUTPUT_DIR)/.config $(OUTPUT_DIR)/.config_original
 	$(BR2_MAKE) BR2_DEFCONFIG=$(CAMERA_CONFIG_REAL) olddefconfig
 	# Create dependency tracking file
 	@echo "# Configuration dependency tracking file" > $(CONFIG_DEPS_FILE)
 	@echo "# Generated on $$(date)" >> $(CONFIG_DEPS_FILE)
-	@echo "CONFIG_INPUT_FILES = $(CONFIG_INPUT_FILES)" >> $(CONFIG_DEPS_FILE)
+	@echo "CONFIG_INPUT_FILES = $(strip $(CONFIG_INPUT_FILES))" >> $(CONFIG_DEPS_FILE)
 	@for file in $(CONFIG_INPUT_FILES); do \
 		if [ -f "$$file" ]; then \
 			echo "$$file: $$(stat -c %Y "$$file")" >> $(CONFIG_DEPS_FILE); \

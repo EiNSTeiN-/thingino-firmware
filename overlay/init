@@ -134,6 +134,12 @@ trap 'on_exit "$@"' EXIT
 mount -t proc proc /proc ||
 	die "Failed to mount /proc!"
 
+# A manual TC25 fast-start boot hands off the ISP before mounting writable data.
+if grep -qw 'tc25_isp_handoff=1' /proc/cmdline && ! modprobe tc25_isp_handoff; then
+	echo "TC25 ISP handoff failed. Rebooting to the normal startup path."
+	exec /sbin/reboot -f
+fi
+
 # Skip if rootfs is NFS, MMC or RAM
 grep -q 'root=.*nfs\|mmcblk\|ram' /proc/cmdline &&
 	die "Not an MTD RootFS!"

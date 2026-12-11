@@ -101,6 +101,22 @@ include $(BR2_EXTERNAL)/board.mk
 export CAMERA
 export CAMERA_CONFIG_REAL
 
+# The stock imaging payload is supplied locally for the optional TC25 layout.
+TC25_FASTSTART_KB := 0
+ifeq ($(SKIP_CAMERA_SELECTION),)
+ifneq ($(strip $(TC25_FASTSTART_DUMP)),)
+ifneq ($(CAMERA),ubia_tc25_t31zx_gc4653)
+$(error TC25_FASTSTART_DUMP is supported only for ubia_tc25_t31zx_gc4653)
+endif
+TC25_FASTSTART_KB := 512
+TC25_FASTSTART_CONFIG_DIR := $(dir $(CAMERA_CONFIG_REAL))
+TC25_FASTSTART_KERNEL_CONFIG := $(abspath $(TC25_FASTSTART_CONFIG_DIR)faststart-kernel.config)
+TC25_FASTSTART_UBOOT_CONFIG := $(abspath $(TC25_FASTSTART_CONFIG_DIR)faststart-uboot.config)
+endif
+endif
+export TC25_FASTSTART_KB
+export TC25_FASTSTART_DUMP
+
 CAMERA_IP_ADDRESS := $(strip $(IP))
 IP_OUTPUT_TAG := $(if $(CAMERA_IP_ADDRESS),$(shell printf '%s' "$(CAMERA_IP_ADDRESS)" | sed 's/[^A-Za-z0-9._-]/_/g'))
 
@@ -243,7 +259,7 @@ ifdef THINGINO_OUTPUT_DIR
 OUTPUT_DIR := $(THINGINO_OUTPUT_DIR)
 endif
 OUTPUT_ROOT_DIR ?= $(BR2_EXTERNAL)/output
-OUTPUT_BASE_DIR = $(OUTPUT_ROOT_DIR)/$(GIT_BRANCH)/$(CAMERA)-$(KERNEL_VERSION)-$(TOOLCHAIN_LIBC)
+OUTPUT_BASE_DIR = $(OUTPUT_ROOT_DIR)/$(GIT_BRANCH)/$(CAMERA)-$(KERNEL_VERSION)-$(TOOLCHAIN_LIBC)$(if $(TC25_FASTSTART_KERNEL_CONFIG),-faststart)
 ifeq ($(SKIP_CAMERA_SELECTION),)
 OUTPUT_DIR ?= $(OUTPUT_BASE_DIR)$(if $(IP_OUTPUT_TAG),-$(IP_OUTPUT_TAG))
 else
@@ -266,6 +282,7 @@ HOST_DIR = $(OUTPUT_DIR)/host
 # include thingino makefile only when board configuration is available
 ifeq ($(SKIP_CAMERA_SELECTION),)
 include $(BR2_EXTERNAL)/thingino.mk
+UBOOT_CONFIG_FRAGMENT_FILES += $(TC25_FASTSTART_UBOOT_CONFIG)
 endif
 
 # Capped XBurst1 SoCs (T10/T20/T21/T30) boot a TPL chain with modern u-boot; allow legacy names
@@ -409,6 +426,11 @@ UB_ENV_BIN := $(OUTPUT_DIR)/images/u-boot-env.bin
 KERNEL_BIN := $(OUTPUT_DIR)/images/uImage
 ROOTFS_BIN := $(OUTPUT_DIR)/images/rootfs.squashfs
 DATA_BIN := $(OUTPUT_DIR)/images/data.jffs2
+ifneq ($(TC25_FASTSTART_KB),0)
+TC25_FASTSTART_BIN := $(OUTPUT_DIR)/images/tc25-faststart.bin
+NOR_TAIL_MTDPARTS := $(TC25_FASTSTART_KB)k(faststart)ro,
+endif
+export NOR_TAIL_MTDPARTS
 
 FIRMWARE_NAME_FULL = thingino-$(CAMERA).bin
 
@@ -448,7 +470,8 @@ endif
 # Largest rootfs that still leaves JFFS2_MIN_SIZE for the data partition.
 # Recursive on purpose: FLASH_SIZE and ROOTFS_OFFSET are defined further down.
 # Clamped at zero for a layout whose fixed partitions already use the flash.
-ROOTFS_PARTITION_MAX = $(shell v=$$(( $(FLASH_SIZE) - $(ROOTFS_OFFSET) - $(JFFS2_MIN_SIZE) )); [ $$v -lt 0 ] && v=0; echo $$v)
+NOR_DATA_END = $(shell echo $$(( $(FLASH_SIZE) - $(TC25_FASTSTART_KB) * 1024 )))
+ROOTFS_PARTITION_MAX = $(shell v=$$(( $(NOR_DATA_END) - $(ROOTFS_OFFSET) - $(JFFS2_MIN_SIZE) )); [ $$v -lt 0 ] && v=0; echo $$v)
 
 # The data partition is the flash tail, so nothing stopped a growing rootfs
 # from starving it: below 5 erase blocks JFFS2 refuses to mount and the camera
@@ -490,10 +513,11 @@ export ALIGN_BLOCK
 # Partition sizes in KB for mtdparts
 KERNEL_SIZE_KB  = $(shell echo $$(($(KERNEL_PARTITION_SIZE) / 1024)))
 ROOTFS_SIZE_KB  = $(shell echo $$(($(ROOTFS_PARTITION_SIZE) / 1024)))
-DATA_SIZE_KB  = $(shell echo $$(($(FLASH_SIZE_KB) - $(ROOTFS_OFFSET) / 1024 - $(ROOTFS_SIZE_KB))))
+DATA_SIZE_KB = $(shell echo $$(( $(DATA_PARTITION_SIZE) / 1024 )))
+SFC_MTDPARTS = $(UBOOT_FLASH_CONTROLLER):$(U_BOOT_SIZE_KB)k(boot),$(UB_ENV_SIZE_KB)k(env),$(BACKUP_SIZE_KB)k(backup),$(KERNEL_SIZE_KB)k(kernel),$(ROOTFS_SIZE_KB)k(rootfs),$(DATA_SIZE_KB)k(data),$(NOR_TAIL_MTDPARTS)$(FLASH_SIZE_KB)k@0(all)
 
 # dynamic partitions
-DATA_PARTITION_SIZE = $(shell echo $$(($(FLASH_SIZE) - $(DATA_OFFSET))))
+DATA_PARTITION_SIZE = $(shell echo $$(( $(NOR_DATA_END) - $(DATA_OFFSET) )))
 else
 FLASH_SIZE_KB :=
 FLASH_SIZE :=

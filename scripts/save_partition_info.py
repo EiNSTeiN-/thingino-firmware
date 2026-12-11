@@ -70,12 +70,14 @@ def generate_mtdparts_string(
     data_kb,
     flash_kb,
     flash_controller="jz_sfc",
+    faststart_kb=0,
 ):
     """Generate MTD partitions string."""
+    faststart = f"{faststart_kb}k(faststart)ro," if faststart_kb else ""
     return (
         f"mtdparts={flash_controller}:{u_boot_kb}k(boot),{ub_env_kb}k(env),"
         f"{backup_kb}k(backup),{kernel_kb}k(kernel),{rootfs_kb}k(rootfs),{data_kb}k(data),"
-        f"{flash_kb}k@0(all)"
+        f"{faststart}{flash_kb}k@0(all)"
     )
 
 
@@ -137,6 +139,7 @@ def main():
     parser.add_argument('build_duration_seconds', type=int)
     parser.add_argument('disk_bytes_written', type=int)
     parser.add_argument('flash_controller', nargs='?', default='jz_sfc')
+    parser.add_argument('--faststart-kb', type=int, default=0)
 
     args = parser.parse_args()
 
@@ -185,6 +188,15 @@ def main():
             'aligned': args.data_bin_size_aligned,
         },
     ]
+    if args.faststart_kb:
+        size = args.faststart_kb * 1024
+        partitions.append({
+            'name': 'FASTSTART',
+            'offset': args.data_offset + args.data_partition_size,
+            'pt_size': size,
+            'content': size,
+            'aligned': size,
+        })
 
     # Get mtdparts from u-boot env
     uboot_env_mtdparts = get_mtdparts_from_uboot_env(args.ub_env_bin)
@@ -193,7 +205,7 @@ def main():
     generated_mtdparts = generate_mtdparts_string(
         args.u_boot_size_kb, args.ub_env_size_kb, args.backup_size_kb,
         args.kernel_size_kb, args.rootfs_size_kb, args.data_size_kb,
-        args.flash_size_kb, args.flash_controller
+        args.flash_size_kb, args.flash_controller, args.faststart_kb
     )
 
     # Generate markdown content

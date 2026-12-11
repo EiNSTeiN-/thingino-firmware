@@ -3,6 +3,7 @@
 
 import argparse
 from hashlib import sha256
+import lzma
 from pathlib import Path
 from struct import unpack_from
 from tempfile import NamedTemporaryFile
@@ -18,6 +19,8 @@ FASTSTART_OFFSET = 0xF80000
 FASTSTART_JOURNAL = 0xFF0000
 JOURNAL_SIZE = 0x10000
 RECORD_SIZE = 0x800
+UBOOT_OFFSET = 0x18000
+UIMAGE_HEADER = 64
 
 
 def build_partition(source):
@@ -46,25 +49,58 @@ def build_partition(source):
     raise ValueError("the stock exposure journal has no complete TC25 records")
 
 
+def check_uboot(bootloader, environment):
+    boot = bootloader.read_bytes()[UBOOT_OFFSET:]
+    if len(boot) < UIMAGE_HEADER or boot[:4] != bytes.fromhex("27051956"):
+        raise ValueError("expected the TC25 U-Boot legacy image at SPI offset 0x18000")
+    payload_size, = unpack_from(">I", boot, 12)
+    data = boot[UIMAGE_HEADER:UIMAGE_HEADER + payload_size]
+    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE, memlimit=32 * 1024 * 1024)
+    compiled = decoder.decompress(data, max_length=2 * 1024 * 1024)
+    if len(data) != payload_size or not decoder.eof or decoder.unused_data:
+        raise ValueError("invalid compressed U-Boot payload")
+    entries = compiled.split(b"\0")
+    defaults = environment.read_bytes().splitlines()
+    for key in (b"bootcmd=", b"mtdparts=", b"tc25_fastboot="):
+        expected = {line for line in defaults if line.startswith(key)}
+        built = {line for line in entries if line.startswith(key)}
+        if len(expected) != 1 or built != expected:
+            raise ValueError(f"U-Boot compiled defaults disagree on {key[:-1].decode()}")
+    if b"zrt prepare - start imaging before a normal Linux boot" not in compiled:
+        raise ValueError("U-Boot is missing the Zeratul prepare command")
+
+
+def write_partition(stock_dump, partition):
+    if stock_dump.resolve() == partition.resolve():
+        raise ValueError("choose a separate output file for the fast-start partition")
+    payload = build_partition(stock_dump)
+    with NamedTemporaryFile(dir=partition.parent, delete=False) as output:
+        path = Path(output.name)
+        try:
+            output.write(payload)
+            output.flush()
+            path.replace(partition)
+        finally:
+            path.unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stock_dump", type=Path)
-    parser.add_argument("partition", type=Path)
+    modes = parser.add_subparsers(dest="mode", required=True)
+    pack = modes.add_parser("pack", help="extract the reserve from the stock dump")
+    pack.add_argument("stock_dump", type=Path)
+    pack.add_argument("partition", type=Path)
+    check = modes.add_parser("check-uboot", help="check compiled U-Boot against the build environment")
+    check.add_argument("bootloader", type=Path)
+    check.add_argument("environment", type=Path)
     args = parser.parse_args()
 
     try:
-        if args.stock_dump.resolve() == args.partition.resolve():
-            raise ValueError("choose a separate output file for the fast-start partition")
-        payload = build_partition(args.stock_dump)
-        with NamedTemporaryFile(dir=args.partition.parent, delete=False) as output:
-            path = Path(output.name)
-            try:
-                output.write(payload)
-                output.flush()
-                path.replace(args.partition)
-            finally:
-                path.unlink(missing_ok=True)
-    except (OSError, ValueError) as error:
+        if args.mode == "pack":
+            write_partition(args.stock_dump, args.partition)
+        else:
+            check_uboot(args.bootloader, args.environment)
+    except (OSError, ValueError, lzma.LZMAError) as error:
         parser.exit(1, f"TC25 fast-start: {error}\n")
 
 

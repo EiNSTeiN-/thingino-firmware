@@ -1,0 +1,28 @@
+Subject: [PATCH] mmc: allow another rescan after a failed probe
+
+The TC25's fixed SDIO host uses manual detection. It can receive
+an explicit detection request before the companion has powered the
+radio. Mark a non-removable card as scanned once a device attaches.
+A failed probe leaves subsequent detection requests available.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/drivers/mmc/core/core.c b/drivers/mmc/core/core.c
+--- a/drivers/mmc/core/core.c
++++ b/drivers/mmc/core/core.c
+@@ -2462,6 +2462,7 @@
+ 	mmc_claim_host(host);
+ 	for (i = 0; i < ARRAY_SIZE(freqs); i++) {
+ 		if (!mmc_rescan_try_freq(host, max(freqs[i], host->f_min))) {
++			host->rescan_entered = 1;
+ 			extend_wakelock = true;
+ 			break;
+ 		}
+@@ -2469,7 +2470,6 @@
+ 			break;
+ 	}
+ 	mmc_release_host(host);
+-	host->rescan_entered = 1;
+  out:
+ 	if (extend_wakelock)
+ 		wake_lock_timeout(&host->detect_wake_lock, HZ / 2);

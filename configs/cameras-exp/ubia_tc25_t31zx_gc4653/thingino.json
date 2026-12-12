@@ -4,7 +4,8 @@
       "pin": [60, 63],
       "mode": "pulse",
       "delay_us": 250000,
-      "settle_us": 10000
+      "settle_us": 10000,
+      "ir_off_before_day": true
     },
     "ir850": 38,
     "white": {

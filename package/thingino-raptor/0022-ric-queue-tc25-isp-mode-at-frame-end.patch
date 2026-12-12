@@ -1,0 +1,192 @@
+Subject: [PATCH] ric: queue TC25 automatic tuning changes at frame end
+
+The stock camera requests night tuning before the night coil pulse
+and day tuning after the day coil releases. The ISP applies the queued
+request at a frame boundary. Reuse the T31 frame wait in RVD after
+acknowledging the request so the filter pulse runs independently.
+
+diff --git a/ric/ric.h b/ric/ric.h
+--- a/ric/ric.h
++++ b/ric/ric.h
+@@ -214,6 +214,7 @@
+ 	/* Dual-GPIO IR-cut off time and coil pulse width */
+ 	unsigned int settle_us;
+ 	bool ir_off_before_day;
++	bool isp_mode_at_frame_end;
+ 	int pulse_ms;
+ 	bool pulse_ms_explicit; /* raptor.conf overrides device metadata */
+ } ric_config_t;
+diff --git a/ric/ric_json.c b/ric/ric_json.c
+--- a/ric/ric_json.c
++++ b/ric/ric_json.c
+@@ -17,6 +17,8 @@
+  *                                 first = day, second = night)
+  *   "ir_off_before_day": true  (in the ircut object, extinguish the
+  *                                lamps before moving to day)
++ *   "isp_mode_at_frame_end": true (in the ircut object, queue automatic
++ *                                  ISP changes at the stock points)
+  *   "ir850": 8 / "ir940": 9      (IR LED GPIOs)
+  *   "ir850": {"pwm_channel": 2, "pwm_level": 60}
+  *                                (IR LED bank on a PWM output, for a
+@@ -211,6 +213,8 @@
+ {
+ 	c->ir_off_before_day =
+ 		cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item, "ir_off_before_day"));
++	c->isp_mode_at_frame_end =
++		cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item, "isp_mode_at_frame_end"));
+ 	const cJSON *settle = cJSON_GetObjectItemCaseSensitive(item, "settle_us");
+ 	if (settle) {
+ 		if (cJSON_IsNumber(settle) && settle->valuedouble >= 0 &&
+diff --git a/ric/ric_daynight.c b/ric/ric_daynight.c
+--- a/ric/ric_daynight.c
++++ b/ric/ric_daynight.c
+@@ -378,26 +378,27 @@
+ 	return 0;
+ }
+ 
+-/*
+- * Set ISP running mode only (day/night) via RVD control socket.
+- * Does not toggle GPIO/IR-cut hardware.
+- */
++static bool ric_request_isp_mode(ric_mode_t mode, bool at_frame_end)
++{
++	const char *name = mode == RIC_MODE_NIGHT ? "night" : "day";
++	const char *command = at_frame_end ? "queue-running-mode" : "set-running-mode";
++	char resp[128];
++	int ret = rss_ctrl_cmd_str(RSS_RUN_DIR "/rvd.sock", command, "value", name, resp,
++				   sizeof(resp), 2000);
++	if (ret < 0) {
++		RSS_WARN("ISP %s request %s failed with status %d", name, command, ret);
++		return false;
++	}
++	if (!rss_ctrl_resp_is_ok(resp)) {
++		RSS_WARN("ISP %s request %s failed with response %s", name, command, resp);
++		return false;
++	}
++	return true;
++}
++
+ void ric_set_isp_mode(ric_mode_t mode)
+ {
+-	char resp[128];
+-	int ret = rss_ctrl_cmd_str(RSS_RUN_DIR "/rvd.sock", "set-running-mode", "value",
+-				   mode == RIC_MODE_NIGHT ? "night" : "day", resp, sizeof(resp),
+-				   2000);
+-	/* The filter and LEDs have already moved; a failure here is a
+-	 * half-finished transition (color at night or B/W in day) that
+-	 * otherwise heals only at the next switch. */
+-	if (ret < 0)
+-		RSS_WARN("ISP %s mode not applied (rvd unreachable) -- image stays in the old "
+-			 "mode until the next transition",
+-			 mode == RIC_MODE_NIGHT ? "night" : "day");
+-	else if (!rss_ctrl_resp_is_ok(resp))
+-		RSS_WARN("ISP %s mode not applied: %s", mode == RIC_MODE_NIGHT ? "night" : "day",
+-			 resp);
++	ric_request_isp_mode(mode, false);
+ }
+ 
+ /*
+@@ -732,8 +733,13 @@
+ 		st->ir_level_idx = 0;
+ 		st->ir_step_run = 0;
+ 	}
++	bool frame_sync = automatic_change && st->settings.isp_mode_at_frame_end;
++	/* Stock queues night tuning before the pulse and day tuning after it. */
++	bool isp_queued = frame_sync && mode == RIC_MODE_NIGHT && ric_request_isp_mode(mode, true);
+ 	ric_apply_optics(st, mode, claim_after_ir);
+-	ric_commit_mode(st, mode, true);
++	if (frame_sync && mode == RIC_MODE_DAY)
++		isp_queued = ric_request_isp_mode(mode, true);
++	ric_commit_mode(st, mode, !isp_queued);
+ }
+ 
+ /* The optics may already be in position when the video daemon starts. */
+diff --git a/rvd/rvd.h b/rvd/rvd.h
+--- a/rvd/rvd.h
++++ b/rvd/rvd.h
+@@ -137,6 +137,10 @@
+ 	 * the frame loop rebuilds everything) */
+ 	_Atomic bool pending_pipeline_reinit;
+ 
++	/* Set by the control handler and consumed by the same loop. */
++	bool isp_mode_queued;
++	rss_isp_mode_t queued_isp_mode;
++
+ 	/* Low latency mode */
+ 	bool low_latency;
+ 
+diff --git a/rvd/rvd_ctrl.c b/rvd/rvd_ctrl.c
+--- a/rvd/rvd_ctrl.c
++++ b/rvd/rvd_ctrl.c
+@@ -1369,14 +1369,24 @@
+ 		return rss_ctrl_resp_json(resp, resp_size, r);
+ 	}
+ 
+-	if (strcmp(cmd, "set-running-mode") == 0) {
++	bool queue_mode = strcmp(cmd, "queue-running-mode") == 0;
++	if (queue_mode || strcmp(cmd, "set-running-mode") == 0) {
+ 		char mode_str[8];
+ 		if (rss_json_get_str(cmd_json, "value", mode_str, sizeof(mode_str)) == 0) {
+-			rss_isp_mode_t mode =
+-				(strcmp(mode_str, "night") == 0) ? RSS_ISP_NIGHT : RSS_ISP_DAY;
+-			int ret = RSS_HAL_CALL(st->ops, isp_set_running_mode, st->hal_ctx, mode);
+-			if (ret != RSS_OK)
+-				return fmt_hal_result(resp, resp_size, ret);
++			bool night = strcmp(mode_str, "night") == 0;
++			rss_isp_mode_t mode = night ? RSS_ISP_NIGHT : RSS_ISP_DAY;
++			if (queue_mode) {
++				if (!night && strcmp(mode_str, "day") != 0)
++					return rss_ctrl_resp_error(resp, resp_size, "need mode day|night");
++				if (!st->ops->isp_wait_frame || !st->ops->isp_set_running_mode)
++					return fmt_hal_result(resp, resp_size, RSS_ERR_NOTSUP);
++				st->queued_isp_mode = mode;
++				st->isp_mode_queued = true;
++			} else {
++				int ret = RSS_HAL_CALL(st->ops, isp_set_running_mode, st->hal_ctx, mode);
++				if (ret != RSS_OK)
++					return fmt_hal_result(resp, resp_size, ret);
++			}
+ 			cJSON *r = cJSON_CreateObject();
+ 			cJSON_AddStringToObject(r, "status", "ok");
+ 			cJSON_AddStringToObject(r, "mode", mode ? "night" : "day");
+diff --git a/rvd/rvd_frame_loop.c b/rvd/rvd_frame_loop.c
+--- a/rvd/rvd_frame_loop.c
++++ b/rvd/rvd_frame_loop.c
+@@ -511,6 +511,22 @@
+ 
+ /* ── Main frame loop: launches threads, handles control socket ── */
+ 
++static void rvd_apply_queued_isp_mode(rvd_state_t *st)
++{
++	rss_isp_mode_t mode = st->queued_isp_mode;
++	const char *name = mode == RSS_ISP_NIGHT ? "night" : "day";
++	/* Two frames at the TC25's stock 15 fps, with scheduling margin. */
++	const int frame_wait_ms = 150;
++	int frame = RSS_HAL_CALL(st->ops, isp_wait_frame, st->hal_ctx, frame_wait_ms);
++	if (frame != RSS_OK)
++		RSS_WARN("ISP frame wait returned %d while changing to %s", frame, name);
++	int result = RSS_HAL_CALL(st->ops, isp_set_running_mode, st->hal_ctx, mode);
++	if (result != RSS_OK)
++		RSS_WARN("Queued ISP mode %s failed with status %d", name, result);
++	else if (frame == RSS_OK)
++		RSS_INFO("ISP mode %s applied after frame end", name);
++}
++
+ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running)
+ {
+ 	st->running = running;
+@@ -616,8 +632,13 @@
+ 			struct epoll_event events[4];
+ 			int n = epoll_wait(epoll_fd, events, 4, 100);
+ 			for (int i = 0; i < n; i++) {
+-				if (events[i].data.fd == ctrl_fd)
++				if (events[i].data.fd == ctrl_fd) {
+ 					rss_ctrl_accept_and_handle(st->ctrl, rvd_ctrl_handler, st);
++					if (st->isp_mode_queued) {
++						st->isp_mode_queued = false;
++						rvd_apply_queued_isp_mode(st);
++					}
++				}
+ 				if (atomic_load(&st->pending_pipeline_reinit)) {
+ 					atomic_store(&st->pending_pipeline_reinit, false);
+ 					/* In-process reinit is unsafe on the old SDK

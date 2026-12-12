@@ -5,10 +5,10 @@ The TC25 stock ISP reports its first six frames over UART2, the same
 console Linux uses. Starting Linux immediately after the coprocessor can
 interleave the kernel command line with the ISP's exposure diagnostics.
 
-Use the stock shared frame counter for a bounded wait on the TC25 manual
-handoff. Clear stale progress before releasing the core. Allow time for
-the two final reports after frame six. Linux still acknowledges the
-mailbox, releases the filter and handles fallback.
+Use the shared frame counter and the stock firmware's completion flag
+for a bounded wait on the TC25 manual handoff. The sixth frame precedes
+the final exposure report. Clear stale frame progress before releasing
+the core. Linux still handles the mailbox, filter release and fallback.
 
 Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
 ---
@@ -31,17 +31,18 @@ diff --git a/arch/mips/mach-xburst/zrt-start.c b/arch/mips/mach-xburst/zrt-start
  #define ZRT_STATE_NIGHT		0x9c
  #define ZRT_PARAM_EV		0x00
  #define ZRT_PARAM_NIGHT		0x10
-@@ -68,6 +70,9 @@
+@@ -68,6 +70,10 @@
  #define ZRT_PARAM_SENSOR1	0x20
  #define ZRT_PARAM_SETTING	0x20
  #define ZRT_PARAM_SETTING_DATA	0x34
 +
-+/* The TC25 RV32 startup loop publishes its final exposure on frame six. */
++/* Specific to the stock RV32 image pinned by pack_tc25_faststart.py. */
 +#define TC25_ISP_STARTUP_FRAMES	6
++#define TC25_ISP_REPORT_DONE	0x12218b50
  
  #define ZRT_NIGHT_WHITE_LIGHT	2
  
-@@ -812,6 +817,8 @@
+@@ -812,6 +818,8 @@
  	writel(0x200, param + 0x30 + shift);
  	if (zrt->soc->t23)
  		memset(state, 0, ZRT_STATE_SIZE);
@@ -50,27 +51,25 @@ diff --git a/arch/mips/mach-xburst/zrt-start.c b/arch/mips/mach-xburst/zrt-start
  
  	light.ae = ae;
  	light.pwm = strstr(tag->env, "pwm_duty=");
-@@ -893,7 +900,26 @@
+@@ -893,7 +901,24 @@
  		zrt_start_core_t31(zrt, fw);
  	tag->riscv_fw = 0;
  
 +	if (IS_ENABLED(CONFIG_T31_TC25_BOOT_PAD_CONFIG) && require_fw) {
++		void __iomem *done = (void *)CKSEG1ADDR(TC25_ISP_REPORT_DONE);
 +		u32 frames;
 +
 +		/*
-+		 * The stock TC25 ISP and Linux share UART2. Give the ISP its
-+		 * startup frames before Linux starts using the console. Keep
-+		 * the same one-second bound as the Linux receiver, which owns
-+		 * the mailbox handshake and the fallback on a missing peer.
++		 * The TC25 ISP shares UART2 with Linux. It publishes frame
++		 * six before printing the final exposure, then sets the SRAM
++		 * flag. Leave the mailbox and filter cleanup to Linux even
++		 * on timeout. Never write the coprocessor's private flag.
 +		 */
 +		if (readl_poll_sleep_timeout(state + ZRT_STATE_FRAMES, frames,
-+					     frames >= TC25_ISP_STARTUP_FRAMES,
-+					     USEC_PER_MSEC, USEC_PER_SEC)) {
-+			puts("zrt: TC25 ISP still waiting for startup frames\n");
-+		} else {
-+			/* Frame six precedes two UART2 lines (~120 bytes at 115200). */
-+			mdelay(20);
-+		}
++					     frames >= TC25_ISP_STARTUP_FRAMES &&
++					     readl(done) == 1,
++					     USEC_PER_MSEC, USEC_PER_SEC))
++			puts("zrt: TC25 ISP startup timed out\n");
 +	}
 +
  	return 0;

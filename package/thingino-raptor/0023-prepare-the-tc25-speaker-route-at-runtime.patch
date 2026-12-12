@@ -1,0 +1,179 @@
+Subject: [PATCH] rad: prepare the TC25 speaker route at runtime
+
+The TC25 boots with PB21 as an input. The stock main audio route takes
+ownership on its first use and holds it low through subsequent playback
+and talkback sessions. Keep the route option per board and claim it in
+the audio output thread on local playback or accepted RTSP talkback.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/rad/rad_main.c b/rad/rad_main.c
+--- a/rad/rad_main.c
++++ b/rad/rad_main.c
+@@ -25,6 +25,7 @@
+ #include <unistd.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <limits.h>
+ 
+ #include <pthread.h>
+ #include <sys/select.h>
+@@ -86,6 +87,9 @@
+ 	_Atomic int rate_pending;
+ 	_Atomic int sample_rate;
+ 	int frame_ms;
++	int route_gpio;
++	_Atomic bool route_pending;
++	bool route_claimed;
+ 	bool speaker_on_demand;
+ 	bool speaker_active;
+ 	bool speaker_gate_error;
+@@ -733,6 +737,14 @@
+ 		return rss_ctrl_resp_ok(resp_buf, resp_buf_size);
+ 	}
+ 
++	if (strcmp(cmd, "ao-prepare-route") == 0) {
++		if (!ctx->ao_enabled)
++			return rss_ctrl_resp_error(resp_buf, resp_buf_size, "ao disabled");
++		if (ctx->ao_ctx->route_gpio >= 0)
++			atomic_store(&ctx->ao_ctx->route_pending, true);
++		return rss_ctrl_resp_ok(resp_buf, resp_buf_size);
++	}
++
+ 	if (strcmp(cmd, "ao-drain") == 0) {
+ 		if (!ctx->ao_enabled)
+ 			return rss_ctrl_resp_ok(resp_buf, resp_buf_size);
+@@ -1154,6 +1166,53 @@
+ 
+ /* ── AO playback thread: reads from speaker ring, sends to hardware ── */
+ 
++static int ao_route_gpio(void)
++{
++	const char *setting = getenv("RSS_AO_ROUTE_LOW_GPIO");
++	if (!setting || !*setting)
++		return -1;
++	char *end;
++	errno = 0;
++	long pin = strtol(setting, &end, 10);
++	if (errno || end == setting || *end || pin < 0 || pin > INT_MAX) {
++		RSS_WARN("invalid audio route GPIO: %s", setting);
++		return -1;
++	}
++	return (int)pin;
++}
++
++static int ao_write_setting(const char *path, const char *value)
++{
++	int fd = open(path, O_WRONLY | O_CLOEXEC);
++	if (fd < 0)
++		return errno;
++	size_t length = strlen(value);
++	ssize_t written = write(fd, value, length);
++	int error = written < 0 ? errno : (size_t)written != length ? EIO : 0;
++	close(fd);
++	return error;
++}
++
++static void ao_prepare_route(ao_thread_ctx_t *ctx)
++{
++	if (ctx->route_gpio < 0 || ctx->route_claimed)
++		return;
++
++	char number[16];
++	char direction[64];
++	snprintf(number, sizeof(number), "%d", ctx->route_gpio);
++	snprintf(direction, sizeof(direction), "/sys/class/gpio/gpio%d/direction", ctx->route_gpio);
++	int error = ao_write_setting("/sys/class/gpio/export", number);
++	if (!error || error == EBUSY)
++		error = ao_write_setting(direction, "low");
++	if (error) {
++		RSS_WARN("audio route GPIO %d: %s", ctx->route_gpio, strerror(error));
++		return;
++	}
++	/* Preserve the board's low output through stream teardown. */
++	ctx->route_claimed = true;
++}
++
+ static bool ao_has_speaker_gate(void)
+ {
+ 	FILE *setting = fopen("/sys/module/audio/parameters/spk_on_demand", "r");
+@@ -1170,15 +1229,7 @@
+ 	if (!ctx->speaker_on_demand || ctx->speaker_active == active)
+ 		return;
+ 
+-	int fd = open("/sys/module/audio/parameters/spk_gate", O_WRONLY | O_CLOEXEC);
+-	int err = fd < 0 ? errno : 0;
+-	if (fd >= 0) {
+-		char value = active ? '1' : '0';
+-		ssize_t written = write(fd, &value, 1);
+-		if (written != 1)
+-			err = written < 0 ? errno : EIO;
+-		close(fd);
+-	}
++	int err = ao_write_setting("/sys/module/audio/parameters/spk_gate", active ? "1" : "0");
+ 	if (err) {
+ 		if (!ctx->speaker_gate_error)
+ 			RSS_WARN("speaker amplifier gate: %s", strerror(err));
+@@ -1258,6 +1309,8 @@
+ 
+ 		/* ── Phase 1: wait for speaker ring ── */
+ 		while (rss_running(ctx->running) && !atomic_load(&ctx->stop) && !ring) {
++			if (atomic_exchange(&ctx->route_pending, false))
++				ao_prepare_route(ctx);
+ 			ao_apply_rate_change(ctx);
+ 			if (atomic_exchange(&ctx->flush, 0)) {
+ 				RSS_HAL_CALL(ctx->ops, ao_clear_buf, ctx->hal_ctx);
+@@ -1292,10 +1345,13 @@
+ 		uint64_t read_seq = 0;
+ 		uint64_t last_write_seq = atomic_load(&hdr->write_seq);
+ 		int idle_count = 0;
++		bool route_prepared = false;
+ 		RSS_DEBUG("speaker ring connected");
+ 
+ 		/* ── Phase 2: read and play frames ── */
+ 		while (rss_running(ctx->running) && !atomic_load(&ctx->stop)) {
++			if (atomic_exchange(&ctx->route_pending, false))
++				ao_prepare_route(ctx);
+ 			if (atomic_exchange(&ctx->flush, 0)) {
+ 				RSS_HAL_CALL(ctx->ops, ao_clear_buf, ctx->hal_ctx);
+ 				RSS_DEBUG("ao: flush requested, dropping ring");
+@@ -1338,8 +1394,13 @@
+ 			}
+ 			idle_count = 0;
+ 
+-			if (length > 0)
++			if (length > 0) {
++				if (!route_prepared) {
++					ao_prepare_route(ctx);
++					route_prepared = true;
++				}
+ 				ao_set_speaker_gate(ctx, true);
++			}
+ 			RSS_HAL_CALL(ctx->ops, ao_send_frame, ctx->hal_ctx, (const int16_t *)buf,
+ 				     length, true);
+ 		}
+@@ -1558,6 +1619,7 @@
+ 	ao_ctx.hal_ctx = hal_ctx;
+ 	ao_ctx.running = dctx.running;
+ 	ao_ctx.frame_ms = frame_ms;
++	ao_ctx.route_gpio = ao_route_gpio();
+ 	ao_enabled = rss_config_get_bool(dctx.cfg, "audio", "ao_enabled", false);
+ 
+ 	if (ao_enabled) {
+diff --git a/rsd/rsd_session.c b/rsd/rsd_session.c
+--- a/rsd/rsd_session.c
++++ b/rsd/rsd_session.c
+@@ -1561,6 +1561,13 @@
+ 		 * used by reader threads: clients_lock → write_lock). */
+ 		if (client->play_pending) {
+ 			client->play_pending = false;
++			if (client->backchannel && getenv("RSS_AO_ROUTE_LOW_GPIO")) {
++				char response[128];
++				int result = rss_ctrl_cmd(RSS_RUN_DIR "/rad.sock", "ao-prepare-route",
++							  response, sizeof(response), 500);
++				if (result < 0 || !rss_ctrl_resp_is_ok(response))
++					RSS_WARN("backchannel: could not prepare the audio route");
++			}
+ 			pthread_mutex_lock(&client->srv->clients_lock);
+ 			/* Backdate last_rtcp so the first SR fires
+ 			 * RSD_SR_FIRST_US after PLAY, not a full interval. */

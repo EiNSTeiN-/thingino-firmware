@@ -1586,6 +1586,25 @@ config RAPTOR_IRCUT_ADC_STARTUP_NIGHT
 	  first reading is at or below this level. The regular ADC
 	  thresholds apply to subsequent transitions.
 
+choice
+	prompt "adc_wait_for_isp (default true)"
+	default RAPTOR_IRCUT_ADC_WAIT_FOR_ISP_DEFAULT
+	help
+	  Wait for ISP exposure to settle after changes in automatic ADC
+	  mode. When disabled for an independent ambient sensor, wait one
+	  polling interval after each completed poll, then sample again.
+
+config RAPTOR_IRCUT_ADC_WAIT_FOR_ISP_DEFAULT
+	bool "default"
+
+config RAPTOR_IRCUT_ADC_WAIT_FOR_ISP_TRUE
+	bool "true"
+
+config RAPTOR_IRCUT_ADC_WAIT_FOR_ISP_FALSE
+	bool "false"
+
+endchoice
+
 config RAPTOR_IRCUT_PHOTO_EV_DAY
 	string "photo_ev_day (photo trigger, default 188000)"
 	default ""

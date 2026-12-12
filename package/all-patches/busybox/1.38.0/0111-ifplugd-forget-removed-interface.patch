@@ -1,0 +1,49 @@
+ifplugd: clear configuration when a monitored device is removed
+
+A device removed via RTM_DELLINK loses its addresses and routes in the
+kernel. Restore an unconfigured state immediately so a replacement with
+the same name gets the up action even if both netlink messages arrive
+in one poll. Preserve debounce for carrier changes on existing devices.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+--- a/networking/ifplugd.c
++++ b/networking/ifplugd.c
+@@ -138,6 +138,7 @@
+ 	smallint iface_last_status;
+ 	smallint iface_prev_status;
+ 	smallint iface_exists;
++	smallint iface_removed;
+ 	smallint api_method_num;
+ 
+ 	/* Used in getopt32, must have sizeof == sizeof(int) */
+@@ -526,6 +527,8 @@
+ 						 && strncmp(G.iface, RTA_DATA(attr), len) == 0
+ 						) {
+ 							G.iface_exists = (mhdr->nlmsg_type == RTM_NEWLINK);
++							if (!G.iface_exists)
++								G.iface_removed = 1;
+ 						}
+ 					}
+ 					attr = RTA_NEXT(attr, attr_len);
+@@ -704,6 +707,20 @@
+ 			G.iface_exists = check_existence_through_netlink();
+ 			if (G.iface_exists < 0) /* error */
+ 				goto exiting;
++			if (G.iface_removed) {
++				/* A re-created interface has no addresses from its predecessor.
++				 * Forget its ifup state even if both events came in one batch.
++				 */
++				G.iface_removed = 0;
++				iface_exists_old = 0;
++				delay_time = 0;
++				iface_status = IFSTATUS_DOWN;
++				G.iface_prev_status = G.iface_last_status;
++				G.iface_last_status = IFSTATUS_DOWN;
++				bb_simple_info_msg("interface removed");
++				if (run_script("down") != 0)
++					goto exiting;
++			}
+ 			if (iface_exists_old != G.iface_exists) {
+ 				bb_info_msg("interface %sappeared",
+ 						G.iface_exists ? "" : "dis");

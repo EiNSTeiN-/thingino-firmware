@@ -6,3 +6,5 @@ RAPTOR_RIC_BEFORE_VIDEO=1
 RSS_T31_STARTUP_AE_TABLE=/usr/share/sensor/tc25-startup-ae.bin
 # Apply the recovered GC4653 exposure and gain before the first frame.
 RSS_TC25_GC4653_INITIAL_AE=1
+# PB21 starts as an input and is held low once an audio route opens.
+RSS_AO_ROUTE_LOW_GPIO=53

@@ -6,8 +6,9 @@ console Linux uses. Starting Linux immediately after the coprocessor can
 interleave the kernel command line with the ISP's exposure diagnostics.
 
 Use the stock shared frame counter for a bounded wait on the TC25 manual
-handoff. Clear stale progress before releasing the core. Linux still
-acknowledges the mailbox, releases the filter and handles fallback.
+handoff. Clear stale progress before releasing the core. Allow time for
+the two final reports after frame six. Linux still acknowledges the
+mailbox, releases the filter and handles fallback.
 
 Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
 ---
@@ -49,11 +50,11 @@ diff --git a/arch/mips/mach-xburst/zrt-start.c b/arch/mips/mach-xburst/zrt-start
  
  	light.ae = ae;
  	light.pwm = strstr(tag->env, "pwm_duty=");
-@@ -893,7 +900,22 @@
+@@ -893,7 +900,26 @@
  		zrt_start_core_t31(zrt, fw);
  	tag->riscv_fw = 0;
  
-+	if (require_fw) {
++	if (IS_ENABLED(CONFIG_T31_TC25_BOOT_PAD_CONFIG) && require_fw) {
 +		u32 frames;
 +
 +		/*
@@ -64,8 +65,12 @@ diff --git a/arch/mips/mach-xburst/zrt-start.c b/arch/mips/mach-xburst/zrt-start
 +		 */
 +		if (readl_poll_sleep_timeout(state + ZRT_STATE_FRAMES, frames,
 +					     frames >= TC25_ISP_STARTUP_FRAMES,
-+					     USEC_PER_MSEC, USEC_PER_SEC))
++					     USEC_PER_MSEC, USEC_PER_SEC)) {
 +			puts("zrt: TC25 ISP still waiting for startup frames\n");
++		} else {
++			/* Frame six precedes two UART2 lines (~120 bytes at 115200). */
++			mdelay(20);
++		}
 +	}
 +
  	return 0;

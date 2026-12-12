@@ -1,0 +1,72 @@
+Subject: [PATCH] raptor: preserve the audio route during startup playback
+
+Tag the firmware completion chime on the speaker ring. The output
+daemon plays those samples with its usual amplifier gate and defers the
+board route GPIO until runtime playback or accepted talkback.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/rac/rac_play.c b/rac/rac_play.c
+--- a/rac/rac_play.c
++++ b/rac/rac_play.c
+@@ -26,6 +26,8 @@
+ #include <opus/opus.h>
+ #endif
+ 
++#include "../speaker_route.h"
++
+ /* ── Play helpers ── */
+ 
+ /*
+@@ -215,7 +217,9 @@
+ 			fclose(in);
+ 		return 1;
+ 	}
+-	rss_ring_set_stream_info(ring, 0x11, 0, 0, 0, sample_rate, 1, 0, 0);
++	const char *startup = getenv("RSS_STARTUP_PLAYBACK");
++	unsigned stream_id = startup && strcmp(startup, "1") == 0 ? RSS_SPEAKER_STARTUP_ID : 0x11;
++	rss_ring_set_stream_info(ring, stream_id, 0, 0, 0, sample_rate, 1, 0, 0);
+ 
+ 	/* Wait for AO thread to attach — prevents beginning cutoff */
+ 	for (int i = 0; i < 40 && g_running; i++) {
+diff --git a/rad/rad_main.c b/rad/rad_main.c
+--- a/rad/rad_main.c
++++ b/rad/rad_main.c
+@@ -27,6 +27,8 @@
+ #include <fcntl.h>
+ #include <limits.h>
+ 
++#include "../speaker_route.h"
++
+ #include <pthread.h>
+ #include <sys/select.h>
+ 
+@@ -1395,9 +1397,13 @@
+ 			idle_count = 0;
+ 
+ 			if (length > 0) {
+-				if (!route_prepared) {
+-					ao_prepare_route(ctx);
+-					route_prepared = true;
++				if (ctx->route_gpio >= 0 && !ctx->route_claimed && !route_prepared) {
++					rss_stream_info_t info;
++					if (rss_ring_get_stream_info(ring, &info) == 0) {
++						if (info.stream_id != RSS_SPEAKER_STARTUP_ID)
++							ao_prepare_route(ctx);
++						route_prepared = true;
++					}
+ 				}
+ 				ao_set_speaker_gate(ctx, true);
+ 			}
+diff --git a/speaker_route.h b/speaker_route.h
+new file mode 100644
+--- /dev/null
++++ b/speaker_route.h
+@@ -0,0 +1,7 @@
++#ifndef RSS_SPEAKER_ROUTE_H
++#define RSS_SPEAKER_ROUTE_H
++
++/* Stream ID on the speaker ring for the first-boot completion sound. */
++#define RSS_SPEAKER_STARTUP_ID 0x1f
++
++#endif

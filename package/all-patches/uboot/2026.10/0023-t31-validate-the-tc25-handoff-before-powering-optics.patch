@@ -51,6 +51,18 @@ diff --git a/arch/mips/mach-xburst/include/mach/zrt.h b/arch/mips/mach-xburst/in
  {
  	return -ENOSYS;
  }
+diff --git a/arch/mips/mach-xburst/spl_zrt.c b/arch/mips/mach-xburst/spl_zrt.c
+--- a/arch/mips/mach-xburst/spl_zrt.c
++++ b/arch/mips/mach-xburst/spl_zrt.c
+@@ -157,7 +157,7 @@
+ 
+ 	ret = zrt_read_tag(&tag);
+ 	if (!ret) {
+-		zrt_fast_start(&tag);
++		zrt_fast_start(&tag, false);
+ 		ret = zrt_boot_slot(spl_image, &tag, 0);
+ 		if (ret)
+ 			ret = zrt_boot_slot(spl_image, &tag, 1);
 diff --git a/arch/mips/mach-xburst/zrt-start.c b/arch/mips/mach-xburst/zrt-start.c
 --- a/arch/mips/mach-xburst/zrt-start.c
 +++ b/arch/mips/mach-xburst/zrt-start.c

@@ -134,8 +134,9 @@ trap 'on_exit "$@"' EXIT
 mount -t proc proc /proc ||
 	die "Failed to mount /proc!"
 
-# A manual TC25 fast-start boot hands off the ISP before mounting writable data.
-if grep -qw 'tc25_isp_handoff=1' /proc/cmdline && ! modprobe tc25_isp_handoff; then
+# A manual TC25 fast-start boot hands off the ISP and releases its filter coils
+# before mounting writable data.
+if grep -qw 'tc25_isp_handoff=1' /proc/cmdline && ! modprobe tc25_isp_handoff release_filter=1; then
 	echo "TC25 ISP handoff failed. Rebooting to the normal startup path."
 	exec /sbin/reboot -f
 fi

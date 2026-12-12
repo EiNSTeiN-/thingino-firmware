@@ -1,0 +1,85 @@
+Subject: [PATCH] MIPS: release TC25 filter coils at the ISP handoff
+
+The stock main program clears PB28 and PB31 at startup and leaves the
+illuminator at its boot level. Release the coils from the early Linux
+receiver when requested by init. This avoids holding the selected coil
+through service startup and also clears it before a fallback reboot.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/arch/mips/xburst/soc-t31/common/tc25_isp_handoff.c b/arch/mips/xburst/soc-t31/common/tc25_isp_handoff.c
+--- a/arch/mips/xburst/soc-t31/common/tc25_isp_handoff.c
++++ b/arch/mips/xburst/soc-t31/common/tc25_isp_handoff.c
+@@ -3,6 +3,7 @@
+ 
+ #include <linux/delay.h>
+ #include <linux/errno.h>
++#include <linux/gpio.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
+ #include <linux/jiffies.h>
+@@ -31,6 +32,7 @@
+ #define TC25_RESULT_MODE     0x9c
+ 
+ static unsigned int ev, lines, again, dgain, red, blue, mode;
++static bool release_filter;
+ module_param(ev, uint, 0444);
+ module_param(lines, uint, 0444);
+ module_param(again, uint, 0444);
+@@ -38,6 +40,8 @@
+ module_param(red, uint, 0444);
+ module_param(blue, uint, 0444);
+ module_param(mode, uint, 0444);
++module_param(release_filter, bool, 0);
++MODULE_PARM_DESC(release_filter, "Release the loader's TC25 filter coils");
+ 
+ static bool __init core_is_clocked(void)
+ {
+@@ -95,7 +99,7 @@
+ 	return 0;
+ }
+ 
+-static int __init tc25_isp_handoff_init(void)
++static int __init tc25_receive_state(void)
+ {
+ 	void __iomem *result, *core;
+ 	int ret = -ENOMEM;
+@@ -114,6 +118,38 @@
+ 	return ret;
+ }
+ 
++static int __init release_coil(unsigned int gpio)
++{
++	int ret = gpio_request_one(gpio, GPIOF_OUT_INIT_LOW, "tc25-ircut");
++
++	if (ret) {
++		pr_err("tc25_isp_handoff: cannot release filter GPIO %u: %d\n", gpio, ret);
++		return ret;
++	}
++
++	/* The T31 GPIO driver retains the output level on free. */
++	gpio_free(gpio);
++	return 0;
++}
++
++static int __init tc25_isp_handoff_init(void)
++{
++	int ret = tc25_receive_state();
++	int day, night;
++
++	if (!release_filter)
++		return ret;
++
++	/* The stock main program clears both coils and leaves PB6 alone. */
++	day = release_coil(GPIO_PB(28));
++	night = release_coil(GPIO_PB(31));
++	if (!day && !night)
++		pr_info("tc25_isp_handoff: released both IR-cut coils\n");
++	if (ret)
++		return ret;
++	return day ?: night;
++}
++
+ static void __exit tc25_isp_handoff_exit(void)
+ {
+ }

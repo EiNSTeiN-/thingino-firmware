@@ -1,0 +1,74 @@
+From: Francois Chagnon <fc@francoischagnon.net>
+Subject: [PATCH] MIPS: wait for TC25 ISP startup before starting Linux
+
+The TC25 stock ISP reports its first six frames over UART2, the same
+console Linux uses. Starting Linux immediately after the coprocessor can
+interleave the kernel command line with the ISP's exposure diagnostics.
+
+Use the stock shared frame counter for a bounded wait on the TC25 manual
+handoff. Clear stale progress before releasing the core. Linux still
+acknowledges the mailbox, releases the filter and handles fallback.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+---
+diff --git a/arch/mips/mach-xburst/zrt-start.c b/arch/mips/mach-xburst/zrt-start.c
+--- a/arch/mips/mach-xburst/zrt-start.c
++++ b/arch/mips/mach-xburst/zrt-start.c
+@@ -30,6 +30,7 @@
+ #include <dm/device_compat.h>
+ #include <linux/bitops.h>
+ #include <linux/delay.h>
++#include <linux/iopoll.h>
+ #include <linux/kernel.h>
+ #include <linux/math64.h>
+ #include <linux/sizes.h>
+@@ -60,6 +61,7 @@
+ /* One block per sensor */
+ #define ZRT_STATE_STEP		0x1000
+ #define ZRT_STATE_EV		0x74
++#define ZRT_STATE_FRAMES	0x78
+ #define ZRT_STATE_NIGHT		0x9c
+ #define ZRT_PARAM_EV		0x00
+ #define ZRT_PARAM_NIGHT		0x10
+@@ -68,6 +70,9 @@
+ #define ZRT_PARAM_SENSOR1	0x20
+ #define ZRT_PARAM_SETTING	0x20
+ #define ZRT_PARAM_SETTING_DATA	0x34
++
++/* The TC25 RV32 startup loop publishes its final exposure on frame six. */
++#define TC25_ISP_STARTUP_FRAMES	6
+ 
+ #define ZRT_NIGHT_WHITE_LIGHT	2
+ 
+@@ -812,6 +817,8 @@
+ 	writel(0x200, param + 0x30 + shift);
+ 	if (zrt->soc->t23)
+ 		memset(state, 0, ZRT_STATE_SIZE);
++	else if (require_fw)
++		writel(0, state + ZRT_STATE_FRAMES);
+ 
+ 	light.ae = ae;
+ 	light.pwm = strstr(tag->env, "pwm_duty=");
+@@ -893,7 +900,22 @@
+ 		zrt_start_core_t31(zrt, fw);
+ 	tag->riscv_fw = 0;
+ 
++	if (require_fw) {
++		u32 frames;
++
++		/*
++		 * The stock TC25 ISP and Linux share UART2. Give the ISP its
++		 * startup frames before Linux starts using the console. Keep
++		 * the same one-second bound as the Linux receiver, which owns
++		 * the mailbox handshake and the fallback on a missing peer.
++		 */
++		if (readl_poll_sleep_timeout(state + ZRT_STATE_FRAMES, frames,
++					     frames >= TC25_ISP_STARTUP_FRAMES,
++					     USEC_PER_MSEC, USEC_PER_SEC))
++			puts("zrt: TC25 ISP still waiting for startup frames\n");
++	}
++
+ 	return 0;
+ }
+ 
+ void zrt_fast_start_handover(void)

@@ -1,0 +1,125 @@
+Subject: [PATCH] ric: inherit the TC25 loader's optical state
+
+The stock loader energizes the selected IR-cut coil and sets PB6 before
+starting the imaging core. The stock main application releases both
+coils without repeating the pulse. A fast-start boot has the selected
+mode in the acknowledged kernel handoff.
+
+Use that mode once for the stock GPIO layout when starting Raptor. The
+normal GPIO initialization releases the coils and can claim the night
+lamp high without a low-going edge. Explicit mode changes keep the
+usual lamp and coil sequencing.
+
+Signed-off-by: Francois Chagnon <fc@francoischagnon.net>
+
+diff --git a/ric/ric.h b/ric/ric.h
+--- a/ric/ric.h
++++ b/ric/ric.h
+@@ -326,7 +326,7 @@
+ } ric_state_t;
+ 
+ /* ric_daynight.c */
+-int ric_gpio_init(ric_state_t *st);
++int ric_gpio_init(ric_state_t *st, bool inherit_night_ir);
+ int ric_white_disable(ric_state_t *st, bool claim);
+ int ric_white_control(ric_state_t *st, const char *value);
+ void ric_apply_optics(ric_state_t *st, ric_mode_t mode, bool claim_white);
+diff --git a/ric/ric_daynight.c b/ric/ric_daynight.c
+--- a/ric/ric_daynight.c
++++ b/ric/ric_daynight.c
+@@ -351,7 +351,7 @@
+ 	pwm_write(ch, "enable", 1);
+ }
+ 
+-int ric_gpio_init(ric_state_t *st)
++int ric_gpio_init(ric_state_t *st, bool inherit_night_ir)
+ {
+ 	if (ric_white_disable(st, false) < 0)
+ 		return -1;
+@@ -361,7 +361,10 @@
+ 	/* Park each bank off right at export: direction "out" leaves the
+ 	 * line raw-low, which on an active-low bank is lit until the
+ 	 * first transition gets around to driving it. */
+-	if (st->settings.gpio_irled >= 0) {
++	if (inherit_night_ir) {
++		if (gpio_export(st->settings.gpio_irled, "high") < 0)
++			return -1;
++	} else if (st->settings.gpio_irled >= 0) {
+ 		gpio_export(st->settings.gpio_irled, "out");
+ 		gpio_set(st->settings.gpio_irled, st->settings.irled_active_low ? 1 : 0);
+ 	}
+diff --git a/ric/ric_main.c b/ric/ric_main.c
+--- a/ric/ric_main.c
++++ b/ric/ric_main.c
+@@ -9,6 +9,7 @@
+  */
+ 
+ #include <errno.h>
++#include <fcntl.h>
+ #include <limits.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -744,6 +745,32 @@
+ 	       strcmp(current, mode == RIC_MODE_NIGHT ? "night" : "day") == 0;
+ }
+ 
++static ric_mode_t take_tc25_optics_handoff(const ric_config_t *config)
++{
++	/* These are the pins driven by the stock TC25 imaging tag. */
++	enum { TC25_DAY_COIL = 60, TC25_NIGHT_COIL = 63, TC25_IR_LAMP = 38 };
++	if (config->gpio_ircut != TC25_DAY_COIL || config->gpio_ircut2 != TC25_NIGHT_COIL ||
++	    config->gpio_irled != TC25_IR_LAMP ||
++	    config->irled_active_low || config->pwm_irled >= 0 || ric_irled_present(config, true))
++		return RIC_MODE_UNSET;
++
++	FILE *result = fopen("/sys/module/tc25_isp_handoff/parameters/mode", "r");
++	if (!result)
++		return RIC_MODE_UNSET;
++	int mode = fgetc(result);
++	int newline = fgetc(result);
++	fclose(result);
++	if ((mode != '0' && mode != '1') || newline != '\n')
++		return RIC_MODE_UNSET;
++
++	/* Only the first optics startup can use the loader's position. */
++	int claim = open(RSS_RUN_DIR "/ric.tc25-optics-used", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++	if (claim < 0)
++		return RIC_MODE_UNSET;
++	close(claim);
++	return mode == '1' ? RIC_MODE_NIGHT : RIC_MODE_DAY;
++}
++
+ /* ── Entry point ── */
+ 
+ int main(int argc, char **argv)
+@@ -793,8 +820,10 @@
+ 	if (!*st.running)
+ 		goto cleanup;
+ 
+-	/* Init GPIOs */
+-	if (ric_gpio_init(&st) < 0)
++	ric_mode_t handoff_mode = prepare_optics ? take_tc25_optics_handoff(&st.settings) : RIC_MODE_UNSET;
++	bool inherit_night_ir = handoff_mode == RIC_MODE_NIGHT &&
++		st.settings.opmode != RIC_FORCE_DAY && st.settings.ir850_enabled;
++	if (ric_gpio_init(&st, inherit_night_ir) < 0)
+ 		goto cleanup;
+ 
+ 	/* Init ADC if trigger=adc; fall back to luma on failure */
+@@ -831,11 +860,16 @@
+ 	if (st.settings.opmode == RIC_FORCE_NIGHT ||
+ 	    (adc_selects_mode && startup_mv >= 0 && startup_mv <= st.settings.adc_startup_night))
+ 		initial_mode = RIC_MODE_NIGHT;
++	if (st.settings.opmode == RIC_AUTO && handoff_mode != RIC_MODE_UNSET)
++		initial_mode = handoff_mode;
+ 	st.current_mode = RIC_MODE_UNSET;
+ 	if (prepare_optics) {
+ 		/* S31raptor waits here before starting the video daemon. The filter
+ 		 * pulse has finished and enabled lamps are set when we signal it. */
+-		ric_apply_optics(&st, initial_mode, false);
++		if (initial_mode != handoff_mode)
++			ric_apply_optics(&st, initial_mode, false);
++		else
++			RSS_INFO("accepted the TC25 loader's %s optics", initial_mode == RIC_MODE_NIGHT ? "night" : "day");
+ 		signal_optics_ready(initial_mode, share_aux0 ? startup_mv : -1);
+ 		wait_for_rvd(&st);
+ 		if (!*st.running) {

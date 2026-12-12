@@ -311,6 +311,10 @@ $(ROOTFS_BIN): $(KERNEL_BIN) $(BR2_EXTERNAL)/configs/common.thingino.json $(CAME
 CAMERA_UENV_FILE = $(wildcard $(BR2_EXTERNAL)/$(CAMERA_SUBDIR)/$(CAMERA)/uenv.txt)
 SFC_BOOT_ARGS = mem=$${osmem} rmem=$${rmem}$$(UBOOT_ISPMEM)$$(UBOOT_NMEM) console=$${serialport},$${baudrate}n8 panic=$${panic_timeout} root=$${root} rootfstype=$${rootfstype} init=$${init} mtdparts=$${mtdparts}
 
+ifneq ($(TC25_FASTSTART_BIN),)
+$(U_BOOT_ENV_TXT): $(BR2_EXTERNAL)/Makefile.utils
+endif
+
 $(U_BOOT_ENV_TXT): $(ROOTFS_BIN) $(BR2_EXTERNAL)/configs/common.uenv.txt $(CAMERA_UENV_FILE) $(THINGINO_USER_UENV_FILES)
 	@$(TEAL) "$@"
 	rm -f $@
@@ -361,7 +365,11 @@ else
 	echo 'bootcmd=$(AUTOUPDATE_PREFIX)sf probe;setenv bootargs $(SFC_BOOT_ARGS);sf read $${loadaddr} $${kern_addr} $${kern_size};bootm $${loadaddr}' >> $@
 ifneq ($(TC25_FASTSTART_BIN),)
 	sed -i '/^tc25_fastboot=/d' $@
-	echo 'tc25_fastboot=if sf probe && sf read $${loadaddr} $${kern_addr} $${kern_size} && iminfo $${loadaddr} && zrt prepare; then setenv bootargs $(SFC_BOOT_ARGS) tc25_isp_handoff=1; bootm $${loadaddr}; fi' >> $@
+	# Complete the fallible Linux boot stages before activating the TC25 optics.
+	printf '%s%s%s\n' \
+		'tc25_fastboot=if sf probe && sf read $${loadaddr} $${kern_addr} $${kern_size} && iminfo $${loadaddr} && ' \
+		'bootm start $${loadaddr} && bootm loados && setenv bootargs $(SFC_BOOT_ARGS) tc25_isp_handoff=1 && ' \
+		'bootm prep && zrt prepare; then bootm go; fi' >> $@
 endif
 endif
 ifeq ($(KERNEL_VERSION),7.4)

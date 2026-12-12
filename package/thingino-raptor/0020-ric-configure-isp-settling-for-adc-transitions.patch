@@ -1,0 +1,57 @@
+Subject: [PATCH] ric: allow ADC transitions without waiting for ISP settling
+
+The TC25 stock worker resumes ADC polling after moving the IR-cut filter
+and changing the lamp. A separate ambient sensor can debounce readings
+one interval after each completed poll while the ISP settles. Keep the
+existing wait enabled by default and when using an ISP exposure trigger.
+
+diff --git a/ric/ric.h b/ric/ric.h
+--- a/ric/ric.h
++++ b/ric/ric.h
+@@ -189,6 +189,7 @@
+ 	/* ADC trigger (trigger=adc only) */
+ 	int adc_channel; /* SU_ADC channel number (default 0) */
+ 	int adc_startup_night; /* Startup night threshold in mV; -1 keeps day */
++	bool adc_wait_for_isp;
+ 	int adc_night;	 /* ADC value below this → night (default 200) */
+ 	int adc_day;	 /* ADC value above this → day (default 600) */
+ 
+diff --git a/ric/ric_main.c b/ric/ric_main.c
+--- a/ric/ric_main.c
++++ b/ric/ric_main.c
+@@ -150,6 +150,7 @@
+ 	c->adc_night = rss_config_get_int(cfg, "ircut", "adc_night", 200);
+ 	c->adc_day = rss_config_get_int(cfg, "ircut", "adc_day", 600);
+ 	c->adc_startup_night = rss_config_get_int(cfg, "ircut", "adc_startup_night", -1);
++	c->adc_wait_for_isp = rss_config_get_bool(cfg, "ircut", "adc_wait_for_isp", true);
+ 
+ 	/* Photo trigger thresholds (high ev = dark on Ingenic) */
+ 	c->photo.ev_night = (uint32_t)rss_config_get_int(cfg, "ircut", "photo_ev_night", 50000);
+@@ -912,9 +913,13 @@ int main(int argc, char **argv)
+ 	while (*st.running) {
+ 		int64_t now_us = rss_timestamp_us();
+ 		if (now_us >= next_poll_us) {
++			int64_t poll_start_us = now_us;
+ 			ric_poll_exposure(&st);
+-			next_poll_us = now_us + (int64_t)st.settings.poll_interval_ms * 1000;
+ 			now_us = rss_timestamp_us();
++			/* The external ADC loop sleeps after reading and moving the optics. */
++			if (st.settings.trigger == RIC_TRIGGER_ADC && !st.settings.adc_wait_for_isp)
++				poll_start_us = now_us;
++			next_poll_us = poll_start_us + (int64_t)st.settings.poll_interval_ms * 1000;
+ 		}
+ 		int wait_ms =
+ 			next_poll_us > now_us ? (int)((next_poll_us - now_us + 999) / 1000) : 0;
+diff --git a/ric/ric_daynight.c b/ric/ric_daynight.c
+--- a/ric/ric_daynight.c
++++ b/ric/ric_daynight.c
+@@ -943,7 +943,8 @@
+ 	/* Cooldown after mode switch: wait for IR LEDs / ISP to stabilize.
+ 	 * After cooldown in night mode, sample total_gain as baseline for
+ 	 * the auto-calibrating night→day transition. */
+-	if (st->cooldown_remaining > 0) {
++	bool wait_for_isp = st->settings.trigger != RIC_TRIGGER_ADC || st->settings.adc_wait_for_isp;
++	if (wait_for_isp && st->cooldown_remaining > 0) {
+ 		st->cooldown_remaining--;
+ 		if (st->cooldown_remaining == 0 && st->current_mode == RIC_MODE_DAY &&
+ 		    st->day_verify_pending) {
